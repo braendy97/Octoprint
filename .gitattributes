@@ -1,0 +1,2 @@
+# Preserve exact Python source bytes across platforms.
+*.py -text

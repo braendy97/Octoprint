@@ -72,3 +72,32 @@ coverage/
 # Windows
 Thumbs.db
 Desktop.ini
+
+# Materialverwaltung private runtime data
+**/network.local.json
+**/gemini.json
+**/tavily.json
+**/device-auth*.json
+**/device_auth*.json
+**/research-credits.json
+**/product-catalog.json
+**/rollennummern.json
+**/tower-preparations/
+**/cura-4.13-resources/
+**/test-settings.json
+**/private-config/
+**/runtime-data/
+**/Originalquellcode-NICHT-VEROEFFENTLICHEN/
+**/Public-Source-Review.txt
+**/*Protokoll.txt
+**/*.lock
+**/*.crt
+**/*.cer
+**/*.der
+**/*.sqlite*
+**/*.bak
+
+# Device authentication runtime data
+**/devices.json
+**/devices.lock
+**/.devices-*

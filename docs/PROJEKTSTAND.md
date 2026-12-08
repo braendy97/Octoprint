@@ -57,3 +57,22 @@ PUB07 - Oeffentliche Beta
 PUB08 - Freiwillige Unterstuetzung einrichten
 PUB09 - Offizielle Plugin-Registrierung
 PUB10 - Version 1.0.0 veroeffentlichen
+
+## GIT01-C - Source import
+
+- All twelve Python modules imported.
+- Machine-specific network values externalized.
+- Python syntax checks passed.
+- SHA256 module dependency checks passed.
+- Public configuration templates available.
+- Private development data stored outside Git.
+- Existing Raspberry Pi installation unchanged.
+- Source snapshot only; no installable release.
+
+Next development tasks:
+
+- Synchronize second workstation.
+- FW01-B: identify printer hardware and preserve settings.
+- Verify plugin runtime dependencies and deployment.
+- Prepare controlled heat tower practical testing.
+- Complete public plugin packaging and licensing.

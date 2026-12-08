@@ -1,0 +1,277 @@
+[
+  {
+    "Name": "tower_geometry.py",
+    "Path": "plugin/helpers/tower_geometry.py",
+    "SHA256": "5994B742099D712856545532DEC5A78DA322344B49E89E74F2F3B8CFE93D94EE",
+    "Bytes": 6899,
+    "Lines": 309,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "collections",
+      "os",
+      "pathlib",
+      "struct"
+    ],
+    "Dependencies": []
+  },
+  {
+    "Name": "tower_slicer.py",
+    "Path": "plugin/helpers/tower_slicer.py",
+    "SHA256": "B06E29E17D23CFAF5E60088C2465F22133994DD7C15B823E03C4BA6BFA41E0BC",
+    "Bytes": 17049,
+    "Lines": 751,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "collections",
+      "fcntl",
+      "hashlib",
+      "importlib.util",
+      "json",
+      "math",
+      "os",
+      "pathlib",
+      "re",
+      "subprocess",
+      "tempfile",
+      "time"
+    ],
+    "Dependencies": [
+      "tower_geometry.py"
+    ]
+  },
+  {
+    "Name": "tower_builder.py",
+    "Path": "plugin/helpers/tower_builder.py",
+    "SHA256": "CCCEBB614A6DD83E79D4BFCAB9ABFD7B15098952BED718EA458AD1DB4315EF84",
+    "Bytes": 16151,
+    "Lines": 778,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "decimal",
+      "hashlib",
+      "importlib.util",
+      "pathlib",
+      "re"
+    ],
+    "Dependencies": [
+      "tower_slicer.py"
+    ]
+  },
+  {
+    "Name": "tower_validator.py",
+    "Path": "plugin/helpers/tower_validator.py",
+    "SHA256": "D2F2AD300AE2EC0461B60A0F0B94F8D033858B43ED4C21DCB6725DAB9E265E9D",
+    "Bytes": 14744,
+    "Lines": 676,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "decimal",
+      "hashlib",
+      "re"
+    ],
+    "Dependencies": []
+  },
+  {
+    "Name": "tower_planner.py",
+    "Path": "plugin/helpers/tower_planner.py",
+    "SHA256": "94BD035BE57EED7458C64C291F37BA85D3FEB28E86594EC8D349FA33FC455AE9",
+    "Bytes": 9511,
+    "Lines": 450,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "hashlib",
+      "importlib.util",
+      "json",
+      "math",
+      "pathlib",
+      "re"
+    ],
+    "Dependencies": [
+      "tower_builder.py",
+      "tower_validator.py"
+    ]
+  },
+  {
+    "Name": "tower_mobile.py",
+    "Path": "plugin/helpers/tower_mobile.py",
+    "SHA256": "5E5D9261CFAE1E96B60D85C225D415E5056D88698A18D17140DF57CB7DD19AA2",
+    "Bytes": 8441,
+    "Lines": 379,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "hashlib",
+      "html",
+      "importlib.util",
+      "json",
+      "math",
+      "os",
+      "pathlib",
+      "re",
+      "tempfile"
+    ],
+    "Dependencies": [
+      "tower_planner.py"
+    ]
+  },
+  {
+    "Name": "materialverwaltung.py",
+    "Path": "plugin/materialverwaltung.py",
+    "SHA256": "A0A47C0B9213443CB49F71E6DF0BDFBD5876F49898ABC482036046F4B8F803DF",
+    "Bytes": 71036,
+    "Lines": 2504,
+    "SyntaxValid": true,
+    "ModifiedForPublication": true,
+    "Imports": [
+      "PIL",
+      "base64",
+      "binascii",
+      "flask",
+      "hashlib",
+      "html",
+      "http.client",
+      "importlib.util",
+      "io",
+      "json",
+      "math",
+      "octoprint.access.permissions",
+      "octoprint.plugin",
+      "os",
+      "pathlib",
+      "qrcode",
+      "re",
+      "requests",
+      "sqlite3",
+      "stat",
+      "threading",
+      "time",
+      "urllib.parse"
+    ],
+    "Dependencies": [
+      "tower_mobile.py"
+    ]
+  },
+  {
+    "Name": "catalog.py",
+    "Path": "plugin/helpers/catalog.py",
+    "SHA256": "53D28CD43A6819662EA3B5DC6D9B209CEE238D5CE9C13FCE0190DA931E98F426",
+    "Bytes": 13875,
+    "Lines": 666,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "copy",
+      "datetime",
+      "fcntl",
+      "json",
+      "math",
+      "os",
+      "pathlib",
+      "re",
+      "stat",
+      "tempfile",
+      "unicodedata",
+      "urllib.parse",
+      "uuid"
+    ],
+    "Dependencies": []
+  },
+  {
+    "Name": "research.py",
+    "Path": "plugin/helpers/research.py",
+    "SHA256": "E60CAE7C38BC75E6C1C5C009A899527ABA585DAF5DA6D59B940B4AF25D21D921",
+    "Bytes": 16205,
+    "Lines": 679,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "datetime",
+      "fcntl",
+      "hashlib",
+      "json",
+      "math",
+      "os",
+      "pathlib",
+      "random",
+      "re",
+      "requests",
+      "stat",
+      "tempfile",
+      "time",
+      "unicodedata",
+      "urllib.parse",
+      "zoneinfo"
+    ],
+    "Dependencies": []
+  },
+  {
+    "Name": "gateway.py",
+    "Path": "plugin/helpers/gateway.py",
+    "SHA256": "E9FF99B4B99076DB243D43D2F950E248A38BC72FC06418451BAC082E77DAF0E5",
+    "Bytes": 12298,
+    "Lines": 415,
+    "SyntaxValid": true,
+    "ModifiedForPublication": true,
+    "Imports": [
+      "flask",
+      "html",
+      "json",
+      "pathlib",
+      "re",
+      "requests",
+      "yaml"
+    ],
+    "Dependencies": []
+  },
+  {
+    "Name": "device_auth.py",
+    "Path": "plugin/helpers/device_auth.py",
+    "SHA256": "B790E5A53A73B130119640A528CC265C639352DA72FA821157A367FAFC1E94EC",
+    "Bytes": 7677,
+    "Lines": 373,
+    "SyntaxValid": true,
+    "ModifiedForPublication": true,
+    "Imports": [
+      "contextlib",
+      "fcntl",
+      "hashlib",
+      "hmac",
+      "json",
+      "os",
+      "pathlib",
+      "re",
+      "secrets",
+      "stat",
+      "tempfile",
+      "time"
+    ],
+    "Dependencies": []
+  },
+  {
+    "Name": "gateway_server.py",
+    "Path": "plugin/helpers/gateway_server.py",
+    "SHA256": "17BA945CC688F5E1A7AADA850179B9EAAB137C46F63E40EABCE5E792F3C84482",
+    "Bytes": 2052,
+    "Lines": 103,
+    "SyntaxValid": true,
+    "ModifiedForPublication": false,
+    "Imports": [
+      "asyncio",
+      "concurrent.futures",
+      "importlib.util",
+      "os",
+      "pathlib",
+      "stat",
+      "sys",
+      "tornado.httpserver",
+      "tornado.netutil",
+      "tornado.wsgi"
+    ],
+    "Dependencies": []
+  }
+]

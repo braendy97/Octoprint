@@ -1,0 +1,8 @@
+# Development snapshot - not a complete installation package
+OctoPrint==2.0.2
+OctoPrint-SpoolManager==1.7.8
+Flask
+requests
+PyYAML
+Pillow
+qrcode
