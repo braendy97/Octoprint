@@ -1,0 +1,538 @@
+import importlib.util
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPERS = ROOT / "plugin" / "helpers"
+
+
+def load(name):
+    key = "controller_test_" + name
+    spec = importlib.util.spec_from_file_location(
+        key, HELPERS / (name + ".py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+lc = load("offset_lifecycle")
+journal = load("offset_journal")
+controller = load("offset_controller")
+
+JOB = lc.JobIdentity("job-1", "a" * 64, 42)
+OTHER = lc.JobIdentity("job-2", "b" * 64, 43)
+
+
+def plan(job=JOB, **changes):
+    values = {
+        "status": "READY_OFFLINE",
+        "sha256": job.sha256,
+        "spool_id": job.spool_id,
+        "tool_offset": -10,
+        "bed_offset": 0,
+        "print_authorized": False,
+    }
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+class Port:
+    simulation_only = True
+
+    def __init__(self):
+        self.offsets = {}
+        self.idle = True
+        self.enabled = False
+        self.writes = []
+        self.before_write = None
+        self.read_failure = False
+        self.write_failure = False
+        self.ignore_write = False
+
+    def read_offsets(self):
+        if self.read_failure:
+            raise OSError("read failed")
+        return dict(self.offsets)
+
+    def is_idle(self):
+        return self.idle
+
+    def external_offsets_enabled(self):
+        return self.enabled
+
+    def write_offsets(self, values):
+        if self.before_write:
+            self.before_write(values)
+
+        self.writes.append(dict(values))
+
+        if self.write_failure:
+            raise OSError("write failed")
+
+        if not self.ignore_write:
+            self.offsets.update(values)
+
+
+@pytest.fixture
+def setup(tmp_path):
+    path = tmp_path / "offset.json"
+    port = Port()
+    ctl = controller.Controller(
+        lc, journal, path, port
+    )
+    assert ctl.initialize().status == "READY_OFFLINE"
+    return ctl, port, path
+
+
+def arm(ctl):
+    result = ctl.prepare(JOB, plan())
+    assert result.state.phase == "ARMED"
+    assert result.print_authorized is False
+
+
+def start(ctl, port):
+    arm(ctl)
+    result = ctl.check_start(JOB, plan())
+    assert result.state.phase == "START_PENDING"
+    port.idle = False
+    result = ctl.event("STARTED", JOB)
+    assert result.state.phase == "ACTIVE"
+
+
+def test_reject_real_port(tmp_path):
+    port = Port()
+    port.simulation_only = False
+    with pytest.raises(ValueError):
+        controller.Controller(
+            lc, journal, tmp_path / "x", port
+        )
+
+
+def test_initialize_once(setup):
+    ctl, port, path = setup
+    assert ctl.initialize().status == "BLOCK"
+    assert journal.load(path, lc) == lc.State()
+    assert port.writes == []
+
+
+def test_before_initialize(tmp_path):
+    port = Port()
+    ctl = controller.Controller(
+        lc, journal, tmp_path / "x", port
+    )
+    assert ctl.prepare(JOB, plan()).status == "BLOCK"
+    assert port.writes == []
+
+
+def test_persist_before_apply(setup):
+    ctl, port, path = setup
+
+    def verify(values):
+        state = journal.load(path, lc)
+        assert state.phase == "APPLY_PENDING"
+        assert state.job == JOB
+        assert values == {"tool0": -10.0}
+
+    port.before_write = verify
+    arm(ctl)
+
+    assert journal.load(path, lc).phase == "ARMED"
+    assert port.offsets == {"tool0": -10.0}
+
+
+def test_complete_lifecycle(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+
+    assert ctl.event("PAUSED", JOB).state.phase == "PAUSED"
+    assert ctl.event("RESUMED", JOB).state.phase == "ACTIVE"
+
+    port.idle = True
+    result = ctl.event("DONE", JOB)
+
+    assert result.state == lc.State()
+    assert journal.load(path, lc) == lc.State()
+    assert port.writes == [
+        {"tool0": -10.0},
+        {"tool0": 0.0},
+    ]
+    assert result.print_authorized is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "DONE",
+        "FAILED",
+        "CANCELLED",
+        "START_REJECTED",
+        "START_EXCEPTION",
+    ],
+)
+def test_terminal_reset(setup, name):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+
+    def verify(values):
+        assert journal.load(path, lc).phase == "RESET_PENDING"
+        assert values == {"tool0": 0.0}
+
+    port.before_write = verify
+
+    result = ctl.event(name, JOB)
+    assert result.state.phase == "IDLE"
+    assert port.offsets["tool0"] == 0
+
+
+def test_duplicate_terminal_event(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+    ctl.event("DONE", JOB)
+    ctl.event("DONE", JOB)
+    assert len(port.writes) == 2
+
+
+def test_terminal_before_idle(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+    port.idle = True
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+
+def test_foreign_offset(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+    port.offsets["tool0"] = 20
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert port.offsets["tool0"] == 20
+    assert len(port.writes) == 1
+
+
+def test_external_offset_enabled(setup):
+    ctl, port, path = setup
+    port.enabled = True
+
+    result = ctl.prepare(JOB, plan())
+    assert result.status == "REVIEW"
+    assert port.writes == []
+
+
+def test_external_offset_enabled_during_print(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+    port.enabled = True
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+
+def test_apply_readback_failure(setup):
+    ctl, port, path = setup
+    port.ignore_write = True
+
+    result = ctl.prepare(JOB, plan())
+    assert result.state.phase == "RECOVERY"
+    assert journal.load(path, lc).phase == "RECOVERY"
+
+
+def test_apply_exception(setup):
+    ctl, port, path = setup
+    port.write_failure = True
+
+    result = ctl.prepare(JOB, plan())
+    assert result.state.phase == "RECOVERY"
+    assert result.print_authorized is False
+
+
+def test_reset_readback_failure(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+    port.ignore_write = True
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert port.offsets["tool0"] == -10
+
+
+def test_reset_exception(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+    port.write_failure = True
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+
+
+def test_wrong_job(setup):
+    ctl, port, path = setup
+    arm(ctl)
+
+    result = ctl.check_start(OTHER, plan(OTHER))
+    assert result.status == "BLOCK"
+    assert ctl.state.phase == "ARMED"
+
+
+@pytest.mark.parametrize("changes", [
+    {"sha256": "b" * 64},
+    {"spool_id": 43},
+    {"spool_id": True},
+    {"status": "BLOCK"},
+    {"status": "REVIEW"},
+    {"tool_offset": -5},
+    {"bed_offset": 5},
+    {"bed_offset": False},
+    {"print_authorized": True},
+])
+def test_changed_preflight(setup, changes):
+    ctl, port, path = setup
+    arm(ctl)
+
+    result = ctl.check_start(JOB, plan(**changes))
+
+    assert result.state.phase == "RECOVERY"
+    assert result.print_authorized is False
+    assert len(port.writes) == 1
+
+
+def test_offset_changed_before_start(setup):
+    ctl, port, path = setup
+    arm(ctl)
+    port.offsets["tool0"] = 5
+
+    result = ctl.check_start(JOB, plan())
+    assert result.state.phase == "RECOVERY"
+
+
+def test_wrong_terminal_job(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+
+    result = ctl.event("DONE", OTHER)
+    assert result.status == "BLOCK"
+    assert ctl.state.phase == "ACTIVE"
+    assert len(port.writes) == 1
+
+
+def test_restart_requires_recovery(setup):
+    ctl, port, path = setup
+    arm(ctl)
+
+    new = controller.Controller(
+        lc, journal, path, port
+    )
+
+    result = new.initialize()
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+    assert new.prepare(JOB, plan()).status == "BLOCK"
+
+
+def test_corrupt_journal_preserved(setup):
+    ctl, port, path = setup
+    path.write_bytes(b"corrupt")
+
+    new = controller.Controller(
+        lc, journal, path, port
+    )
+
+    assert new.initialize().state.phase == "RECOVERY"
+    assert path.read_bytes() == b"corrupt"
+    assert port.writes == []
+
+
+def test_persistence_failure_before_apply(
+    setup, monkeypatch
+):
+    ctl, port, path = setup
+
+    def fail(*args):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(journal, "save", fail)
+
+    result = ctl.prepare(JOB, plan())
+    assert result.state.phase == "RECOVERY"
+    assert ctl.persistence_fault is True
+    assert port.writes == []
+    assert ctl.prepare(JOB, plan()).status == "BLOCK"
+
+
+def test_persistence_failure_after_apply(
+    setup, monkeypatch
+):
+    ctl, port, path = setup
+    original = journal.save
+
+    def fail_after_apply(path, state, lifecycle):
+        if state.phase == "ARMED":
+            raise OSError("disk unavailable")
+        return original(path, state, lifecycle)
+
+    monkeypatch.setattr(
+        journal, "save", fail_after_apply
+    )
+
+    result = ctl.prepare(JOB, plan())
+
+    assert result.state.phase == "RECOVERY"
+    assert ctl.persistence_fault is True
+    assert journal.load(path, lc).phase == "APPLY_PENDING"
+    assert port.offsets["tool0"] == -10
+    assert result.print_authorized is False
+
+
+def test_persistence_failure_before_reset(
+    setup, monkeypatch
+):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+
+    def fail(*args):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(journal, "save", fail)
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+    assert port.offsets["tool0"] == -10
+
+
+def test_concurrent_prepare(setup):
+    ctl, port, path = setup
+
+    def submit(job):
+        return ctl.prepare(job, plan(job))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, [JOB, OTHER]))
+
+    assert sorted(
+        result.status for result in results
+    ) == ["BLOCK", "READY_OFFLINE"]
+
+    assert len(port.writes) == 1
+    assert journal.load(path, lc).phase == "ARMED"
+
+
+def test_baseline_changed_after_journal(
+    setup, monkeypatch
+):
+    ctl, port, path = setup
+    original = journal.save
+
+    def changed(path, state, lifecycle):
+        original(path, state, lifecycle)
+
+        if state.phase == "APPLY_PENDING":
+            port.offsets["tool0"] = 15
+
+    monkeypatch.setattr(journal, "save", changed)
+
+    result = ctl.prepare(JOB, plan())
+    assert result.state.phase == "RECOVERY"
+    assert port.writes == []
+    assert port.offsets["tool0"] == 15
+
+
+def test_tower_baseline(setup):
+    ctl, port, path = setup
+
+    result = ctl.check_tower_baseline()
+    assert result.status == "READY_OFFLINE"
+    assert result.print_authorized is False
+
+    arm(ctl)
+
+    result = ctl.check_tower_baseline()
+    assert result.status == "BLOCK"
+    assert len(port.writes) == 1
+
+
+def test_read_failure(setup):
+    ctl, port, path = setup
+    port.read_failure = True
+
+    result = ctl.prepare(JOB, plan())
+    assert result.state.phase == "RECOVERY"
+    assert port.writes == []
+
+
+def test_disconnect(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+
+    result = ctl.event("DISCONNECTED", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+
+def test_resume_conflict(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("PAUSED", JOB)
+
+    port.offsets["tool0"] = 0
+
+    result = ctl.event("RESUMED", JOB)
+    assert result.state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+
+def test_zero_offset_job(setup):
+    ctl, port, path = setup
+    value = plan(tool_offset=0)
+
+    assert ctl.prepare(
+        JOB, value
+    ).state.phase == "ARMED"
+
+    assert ctl.check_start(
+        JOB, value
+    ).state.phase == "START_PENDING"
+
+    port.idle = False
+    ctl.event("STARTED", JOB)
+    port.idle = True
+
+    result = ctl.event("DONE", JOB)
+    assert result.state.phase == "IDLE"
+    assert port.writes == [{"tool0": 0.0}]
+
+
+def test_no_bed_write(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    port.idle = True
+    ctl.event("DONE", JOB)
+
+    assert all(
+        set(write) == {"tool0"}
+        for write in port.writes
+    )
