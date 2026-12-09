@@ -1,0 +1,196 @@
+.lv-root {
+    --lv-border: #b6bdc7;
+    --lv-accent: #2867a8;
+    --lv-green: #258044;
+    --lv-danger: #ad3636;
+    max-width: 1000px;
+    margin: 0 auto;
+    font: inherit;
+    color: inherit;
+    padding: 12px;
+}
+.lv-root, .lv-root * {
+    box-sizing: border-box;
+}
+.lv-root [hidden] {
+    display: none !important;
+}
+.lv-root h2, .lv-root h3 {
+    margin: 0 0 12px;
+}
+.lv-header, .lv-progress-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+.lv-badge {
+    border: 1px solid var(--lv-border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 13px;
+}
+.lv-notice {
+    border-left: 4px solid var(--lv-accent);
+    padding: 10px 12px;
+    background: rgba(100, 116, 139, .08);
+    min-height: 42px;
+}
+.lv-start, .lv-workspace, .lv-temperatures {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+}
+.lv-root button {
+    border: 1px solid var(--lv-border);
+    border-radius: 6px;
+    background: rgba(120, 130, 140, .08);
+    color: inherit;
+    font: inherit;
+    min-height: 42px;
+    padding: 9px 12px;
+    cursor: pointer;
+    margin: 0;
+    white-space: normal;
+}
+.lv-root button:focus-visible {
+    outline: 3px solid #6aa9ee;
+    outline-offset: 2px;
+}
+.lv-root button:disabled {
+    opacity: .45;
+    cursor: default;
+}
+.lv-root .lv-primary {
+    background: var(--lv-accent);
+    border-color: var(--lv-accent);
+    color: white;
+    font-weight: 600;
+}
+.lv-start button {
+    min-height: 64px;
+    font-size: 16px;
+}
+.lv-panel {
+    border: 1px solid var(--lv-border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-top: 16px;
+}
+.lv-temperatures label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.lv-root input {
+    width: 90px;
+    height: 42px;
+    padding: 5px;
+    font-size: 18px;
+    margin: 0;
+}
+.lv-actions, .lv-step-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0;
+}
+.lv-bed-label {
+    text-align: center;
+    padding: 6px;
+    font-size: 13px;
+}
+.lv-bed {
+    display: grid;
+    aspect-ratio: 1;
+    gap: 6px;
+    padding: 12px;
+    border: 2px solid var(--lv-border);
+    background: rgba(100, 116, 139, .07);
+    border-radius: 6px;
+}
+.lv-bed.lv-four {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+}
+.lv-bed.lv-mesh {
+    grid-template-columns: repeat(var(--lv-columns), minmax(0, 1fr));
+    grid-template-rows: repeat(var(--lv-rows), minmax(0, 1fr));
+}
+.lv-root .lv-bed button {
+    padding: 3px;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    font-weight: 600;
+}
+.lv-bed button small {
+    font-size: clamp(9px, 1.5vw, 13px);
+    font-weight: 400;
+}
+.lv-root .lv-current,
+.lv-root .lv-step-selected {
+    color: white;
+    background: var(--lv-accent);
+    border-color: var(--lv-accent);
+    opacity: 1;
+}
+.lv-root .lv-measured {
+    color: white;
+    background: var(--lv-green);
+    border-color: var(--lv-green);
+    opacity: 1;
+}
+.lv-point-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.lv-point-number {
+    font-size: 32px;
+    line-height: 1.2;
+}
+.lv-point-controls button {
+    margin-bottom: 5px;
+}
+.lv-z-display {
+    font-size: 24px;
+    font-variant-numeric: tabular-nums;
+}
+.lv-root progress {
+    width: 100%;
+    margin: 8px 0;
+    height: 16px;
+    accent-color: var(--lv-green);
+}
+.lv-root .lv-abort {
+    color: var(--lv-danger);
+    border-color: var(--lv-danger);
+    margin-top: 16px;
+    width: 100%;
+}
+.lv-progress-label {
+    margin-top: 16px;
+}
+@media (max-width: 600px) {
+    .lv-workspace {
+        grid-template-columns: 1fr;
+    }
+    .lv-root {
+        padding: 6px;
+    }
+    .lv-panel {
+        padding: 10px;
+    }
+    .lv-start button {
+        font-size: 14px;
+    }
+    .lv-bed {
+        max-width: 420px;
+        margin: auto;
+    }
+}

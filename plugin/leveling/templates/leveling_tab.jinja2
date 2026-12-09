@@ -1,0 +1,139 @@
+<section class="lv-root" data-leveling data-mode="locked">
+
+  <header class="lv-header">
+    <h2>Leveling</h2>
+    <span class="lv-badge" data-role="mode-label">
+      Hardwarezugriff gesperrt
+    </span>
+  </header>
+
+  <p class="lv-notice" data-role="status" role="status" aria-live="polite">
+    Noch keine Hardwarefreigabe.
+  </p>
+
+  <div class="lv-start">
+    <button type="button" class="lv-primary" data-action="start-four" disabled>
+      Vierpunkt-Leveling starten
+    </button>
+    <button type="button" class="lv-primary" data-action="start-mesh" disabled>
+      Mesh-Leveling starten
+    </button>
+  </div>
+
+  <section class="lv-panel">
+    <h3>Temperaturen</h3>
+
+    <div class="lv-temperatures">
+      <label>
+        Düse – Sollwert
+        <span>
+          <input type="number" min="0" max="250" step="1"
+                 value="190" data-role="tool-target" disabled>
+          °C
+        </span>
+      </label>
+
+      <label>
+        Druckbett – Sollwert
+        <span>
+          <input type="number" min="0" max="100" step="1"
+                 value="60" data-role="bed-target" disabled>
+          °C
+        </span>
+      </label>
+    </div>
+
+    <div class="lv-actions">
+      <button type="button" data-action="pla" disabled>PLA 190/60</button>
+      <button type="button" data-action="heat" disabled>Aufheizen</button>
+      <button type="button" data-action="cool" disabled>Heizung aus</button>
+    </div>
+
+    <p data-role="temperature-status">Heizung aus</p>
+  </section>
+
+  <section class="lv-panel" data-role="workspace" hidden>
+    <h3 data-role="workspace-title">Druckbett</h3>
+
+    <div class="lv-workspace">
+      <div>
+        <div class="lv-bed-label">Hinten</div>
+        <div class="lv-bed" data-role="bed"></div>
+        <div class="lv-bed-label">Vorne</div>
+      </div>
+
+      <div class="lv-point-controls">
+
+        <span>Aktueller Punkt</span>
+        <strong class="lv-point-number" data-role="current-point">–</strong>
+        <span data-role="position">–</span>
+
+        <div data-role="four-controls" hidden>
+          <div class="lv-actions">
+            <button type="button" data-action="previous" disabled>
+              Zurück
+            </button>
+            <button type="button" data-action="next" disabled>
+              Weiter
+            </button>
+          </div>
+
+          <button type="button" data-action="repeat" disabled>
+            Punkt erneut anfahren
+          </button>
+
+          <button type="button" data-action="finish-four" disabled>
+            Vierpunkt-Leveling beenden
+          </button>
+        </div>
+
+        <div data-role="mesh-controls" hidden>
+          <div class="lv-z-display">
+            Z: <strong data-role="z-position">0,20</strong> mm
+          </div>
+
+          <div class="lv-step-options" aria-label="Z-Schrittweite">
+            <button type="button" data-step="0.01" disabled>0,01</button>
+            <button type="button" data-step="0.02" disabled>0,02</button>
+            <button type="button" data-step="0.10" disabled>0,10</button>
+          </div>
+
+          <div class="lv-actions">
+            <button type="button" data-action="z-up" disabled>↑ Z</button>
+            <button type="button" data-action="z-down" disabled>↓ Z</button>
+          </div>
+
+          <button type="button" class="lv-primary"
+                  data-action="confirm" disabled>
+            Punkt bestätigen &amp; weiter
+          </button>
+        </div>
+
+      </div>
+    </div>
+
+    <div data-role="progress-area" hidden>
+      <div class="lv-progress-label">
+        <span>Mesh-Fortschritt</span>
+        <strong data-role="progress-text">0 / 25</strong>
+      </div>
+      <progress data-role="progress" value="0" max="25"></progress>
+    </div>
+
+    <button type="button" class="lv-abort" data-action="abort" disabled>
+      Leveling abbrechen
+    </button>
+  </section>
+
+  <section class="lv-panel">
+    <h3>Mesh-Verwaltung</h3>
+    <p data-role="mesh-status">Kein Mesh vorhanden</p>
+    <div class="lv-actions">
+      <button type="button" data-action="save" disabled>Mesh speichern</button>
+      <button type="button" data-action="activate" disabled>Mesh aktivieren</button>
+      <button type="button" data-action="deactivate" disabled>Mesh deaktivieren</button>
+      <button type="button" data-action="show" disabled>Mesh anzeigen</button>
+    </div>
+  </section>
+
+</section>
