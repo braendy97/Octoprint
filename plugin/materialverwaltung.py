@@ -260,7 +260,8 @@ def mv_photo_validate(data):
             else:
                 data[name] = value
 
-    for name, limits in MV_NUMBER_LIMITS.items():
+    for name in MV_PHOTO_NUMBERS:
+        limits = MV_NUMBER_LIMITS[name]
         value = data[name]
 
         if value is not None:
@@ -421,10 +422,21 @@ def mv_photo_gemini(image):
         }
     }
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/"
-        + model + ":generateContent"
-    )
+    # FIL-AI03-B: bounded retries and tested fallback.
+    fallback_model = "models/gemini-3.1-flash-lite"
+
+    attempts = [
+        (model, 0),
+        (model, 2),
+        (model, 5)
+    ]
+
+    if model != fallback_model:
+        attempts.append((fallback_model, 0))
+
+    result = None
+    last_status = None
+    retryable = (408, 500, 502, 503, 504)
 
     with requests.Session() as session:
         session.trust_env = False
@@ -433,7 +445,15 @@ def mv_photo_gemini(image):
             "Content-Type": "application/json"
         })
 
-        for attempt in range(2):
+        for active_model, delay in attempts:
+            if delay:
+                time.sleep(delay)
+
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/"
+                + active_model + ":generateContent"
+            )
+
             try:
                 with session.post(
                     url,
@@ -442,33 +462,33 @@ def mv_photo_gemini(image):
                     allow_redirects=False
                 ) as response:
 
-                    if response.status_code == 200:
+                    last_status = response.status_code
+
+                    if last_status == 200:
                         result = response.json()
                         break
 
-                    if response.status_code == 429:
+                    if last_status == 429:
                         raise RuntimeError(
                             "Gemini-Kontingent erreicht."
                         )
 
-                    if response.status_code not in (500, 502, 503, 504):
+                    if last_status not in retryable:
                         raise RuntimeError(
-                            "Gemini HTTP " + str(response.status_code)
+                            "Gemini HTTP " + str(last_status)
                         )
 
             except (
                 requests.Timeout,
                 requests.ConnectionError
             ):
-                pass
+                last_status = "NETWORK"
 
-            if attempt == 0:
-                time.sleep(2)
-
-        else:
-            raise RuntimeError(
-                "Gemini momentan nicht erreichbar."
-            )
+    if result is None:
+        raise RuntimeError(
+            "Gemini momentan nicht erreichbar: "
+            + str(last_status)
+        )
 
     candidates = result.get("candidates") or []
 
@@ -486,6 +506,14 @@ def mv_photo_gemini(image):
         if not part.get("thought")
     )
 
+    text = text.strip()
+    fenced = re.fullmatch(
+        r"```(?:json)?\s*(.*?)\s*```",
+        text,
+        flags=re.IGNORECASE | re.DOTALL
+    )
+    if fenced:
+        text = fenced.group(1).strip()
     return mv_photo_validate(json.loads(text))
 
 
