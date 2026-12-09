@@ -295,3 +295,527 @@ def test_temporary_snapshot_removed(tmp_path):
     assert result.status == "READY_OFFLINE", result
     assert len(inspected_paths) == 1
     assert not inspected_paths[0].exists()
+
+class ReadOnlyTestFileManager:
+    def __init__(self, root):
+        self.root = root
+        self.outside = None
+
+    def path_in_storage(self, storage, name):
+        assert storage == "local"
+        return name
+
+    def path_on_disk(self, storage, name):
+        assert storage == "local"
+
+        if self.outside is not None:
+            return str(self.outside)
+
+        return str(self.root / name)
+
+
+@pytest.fixture
+def readonly_job(tmp_path):
+    native = load_path(
+        "native_controller_fixtures",
+        ROOT / "tests/test_offset_controller.py",
+    )
+
+    root = tmp_path / "uploads"
+    root.mkdir()
+
+    file = root / "test.gcode"
+    file.write_bytes(fixtures.gcode())
+
+    manager = ReadOnlyTestFileManager(root)
+
+    model = fixtures.row(code="F0123")
+
+    registry = {
+        "F0123": {
+            "state": "registered",
+            "databaseId": 123,
+        }
+    }
+
+    external = {"enabled": False}
+    selected = [model]
+
+    source = verified.ReadOnlyJobSource(
+        file_manager=manager,
+        upload_root=root,
+        spool_plugin=SimpleNamespace(
+            loadSelectedSpools=lambda: selected
+        ),
+        registry_reader=lambda: registry,
+        external_offsets_reader=lambda: external["enabled"],
+        lifecycle=native.lc,
+        material_core=core,
+        adapter=adapter,
+        policy=policy,
+        calibration_contract=calibration,
+        material_preflight=preflight,
+        calibrated_preflight=integration,
+        strict_inspector=strict,
+        tool_limits=(190, 230),
+        bed_limits=(40, 80),
+    )
+
+    job = SimpleNamespace(
+        storage="local",
+        path="test.gcode",
+    )
+
+    return SimpleNamespace(
+        source=source,
+        job=job,
+        file=file,
+        root=root,
+        model=model,
+        registry=registry,
+        selected=selected,
+        external=external,
+        manager=manager,
+        native=native,
+        tmp_path=tmp_path,
+    )
+
+
+def readonly_plan(context, identity):
+    return context.source.read_plan(
+        context.job,
+        identity,
+        {"tool0": 0, "bed": 0},
+    )
+
+
+def test_readonly_job_valid_real_preflight(readonly_job):
+    c = readonly_job
+
+    identity = c.source.identity_of(c.job)
+
+    assert identity == c.source.identity_of(c.job)
+
+    assert identity.sha256 == hashlib.sha256(
+        c.file.read_bytes()
+    ).hexdigest()
+
+    assert identity.spool_id == 123
+
+    result = readonly_plan(c, identity)
+
+    assert result.status == "READY_OFFLINE", result
+    assert result.tool_offset == -10
+    assert result.bed_offset == 0
+    assert result.print_authorized is False
+
+
+def test_readonly_job_file_unchanged(readonly_job):
+    c = readonly_job
+
+    original = c.file.read_bytes()
+    timestamp = c.file.stat().st_mtime_ns
+
+    result = readonly_plan(
+        c, c.source.identity_of(c.job)
+    )
+
+    assert result.status == "READY_OFFLINE", result
+    assert c.file.read_bytes() == original
+    assert c.file.stat().st_mtime_ns == timestamp
+
+
+def test_readonly_job_changed_file(readonly_job):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+
+    c.file.write_bytes(
+        c.file.read_bytes() + b"\n; changed"
+    )
+
+    assert c.source.identity_of(c.job) != identity
+    assert readonly_plan(c, identity).status == "REVIEW"
+
+
+def test_readonly_job_other_path_same_bytes(readonly_job):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+
+    other = c.root / "other.gcode"
+    other.write_bytes(c.file.read_bytes())
+
+    c.job.path = "other.gcode"
+
+    changed = c.source.identity_of(c.job)
+
+    assert changed.sha256 == identity.sha256
+    assert changed != identity
+
+    assert readonly_plan(c, identity).status == "REVIEW"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "roll",
+        "temperature",
+        "calibration_date",
+        "remaining",
+        "material",
+        "density",
+        "diameter",
+        "registry",
+        "empty",
+    ],
+)
+def test_readonly_job_material_changes(
+    readonly_job, change
+):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+
+    if change == "roll":
+        c.model["databaseId"] = 456
+        c.registry["F0123"]["databaseId"] = 456
+
+    elif change == "temperature":
+        c.model["temperature"] = 210
+
+    elif change == "calibration_date":
+        c.model["labels"][2] = (
+            "Kalibriert am: 2026-12-10T00:00:00+00:00"
+        )
+
+    elif change == "remaining":
+        c.model["remainingWeight"] = 790
+        c.model["usedWeight"] = 210
+
+    elif change == "material":
+        c.model["material"] = "PETG"
+
+    elif change == "density":
+        c.model["density"] = 1.25
+
+    elif change == "diameter":
+        c.model["diameter"] = 2.85
+
+    elif change == "registry":
+        c.registry["F0123"]["state"] = "archived"
+
+    elif change == "empty":
+        c.model["remainingWeight"] = 0
+        c.model["usedWeight"] = 1000
+
+    result = readonly_plan(c, identity)
+
+    assert result.status != "READY_OFFLINE"
+    assert result.print_authorized is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../test.gcode",
+        "/test.gcode",
+        "folder/../test.gcode",
+        "folder//test.gcode",
+        "C:/test.gcode",
+        "test.stl",
+    ],
+)
+def test_readonly_job_invalid_path(readonly_job, path):
+    c = readonly_job
+    c.job.path = path
+
+    with pytest.raises(ValueError):
+        c.source.identity_of(c.job)
+
+
+def test_readonly_job_external_file(readonly_job):
+    c = readonly_job
+
+    outside = c.tmp_path / "outside.gcode"
+    outside.write_bytes(c.file.read_bytes())
+
+    c.manager.outside = outside
+
+    with pytest.raises(
+        ValueError, match="NATIVE_FILE_PATH_MISMATCH"
+    ):
+        c.source.identity_of(c.job)
+
+
+def test_readonly_job_nonlocal_storage(readonly_job):
+    c = readonly_job
+    c.job.storage = "sdcard"
+
+    with pytest.raises(
+        ValueError, match="UNSUPPORTED_JOB_STORAGE"
+    ):
+        c.source.identity_of(c.job)
+
+
+@pytest.mark.parametrize(
+    "enabled", [True, None]
+)
+def test_readonly_job_external_offsets(
+    readonly_job, enabled
+):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+
+    c.external["enabled"] = enabled
+
+    result = readonly_plan(c, identity)
+
+    assert result.reason == "EXTERNAL_OFFSETS_NOT_DISABLED"
+    assert result.print_authorized is False
+
+
+def test_readonly_job_no_spool(readonly_job):
+    c = readonly_job
+    c.selected.clear()
+
+    with pytest.raises(
+        ValueError, match="NO_SELECTED_SPOOL"
+    ):
+        c.source.identity_of(c.job)
+
+
+def test_readonly_job_multiple_spools(readonly_job):
+    c = readonly_job
+
+    c.selected.append(
+        fixtures.row(
+            databaseId=456,
+            code="F0456",
+        )
+    )
+
+    with pytest.raises(
+        ValueError, match="MULTIPLE_TOOLS_SELECTED"
+    ):
+        c.source.identity_of(c.job)
+
+
+def test_readonly_job_missing_file(readonly_job):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+
+    c.file.unlink()
+
+    assert readonly_plan(c, identity).status == "REVIEW"
+
+
+def test_readonly_job_change_during_preflight(
+    readonly_job, monkeypatch
+):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+    original = verified.prepare_file
+
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+
+        c.file.write_bytes(
+            c.file.read_bytes() + b"\n; changed"
+        )
+
+        return result
+
+    monkeypatch.setattr(
+        verified, "prepare_file", changed
+    )
+
+    result = readonly_plan(c, identity)
+
+    assert result.reason == (
+        "IDENTITY_CHANGED_DURING_PREFLIGHT"
+    )
+
+    assert result.print_authorized is False
+
+
+def test_readonly_job_roll_change_during_preflight(
+    readonly_job, monkeypatch
+):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+    original = verified.prepare_file
+
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+
+        c.model["databaseId"] = 456
+        c.registry["F0123"]["databaseId"] = 456
+
+        return result
+
+    monkeypatch.setattr(
+        verified, "prepare_file", changed
+    )
+
+    result = readonly_plan(c, identity)
+
+    assert result.reason == (
+        "IDENTITY_CHANGED_DURING_PREFLIGHT"
+    )
+
+
+@pytest.mark.parametrize("immediate", [False, True])
+def test_readonly_job_native_simulation(
+    readonly_job, immediate
+):
+    c = readonly_job
+    n = c.native
+
+    port = n.Port()
+
+    ctl = n.controller.Controller(
+        n.lc,
+        n.journal,
+        c.tmp_path / "controller.json",
+        port,
+    )
+
+    assert ctl.initialize().status == "READY_OFFLINE"
+
+    printer_type = (
+        n.controller.make_simulated_native_printer(
+            n.FakeNativePrinter,
+            ctl,
+            c.source.identity_of,
+            lambda printer: printer.selected,
+            lambda printer, identity, offsets:
+                c.source.read_plan(
+                    printer.selected,
+                    identity,
+                    offsets,
+                ),
+        )
+    )
+
+    printer = printer_type()
+
+    if immediate:
+        result = printer.set_job(
+            c.job,
+            print_after_select=True,
+        )
+    else:
+        printer.set_job(c.job)
+        result = printer.start_print()
+
+    assert result.status == "PENDING", result
+    assert result.print_authorized is False
+    assert ctl.state.phase == "START_PENDING"
+    assert len(printer.start_calls) == 1
+    assert port.offsets["tool0"] == -10
+
+
+def test_readonly_job_path_api_metadata_independent(
+    readonly_job, monkeypatch
+):
+    c = readonly_job
+
+    path_type = type(c.file)
+    original_stat = path_type.stat
+
+    def alternate_stat(path, *args, **kwargs):
+
+        info = original_stat(path, *args, **kwargs)
+
+        if (
+            path != c.file
+            or kwargs.get("follow_symlinks") is False
+        ):
+            return info
+
+        # Emulate a platform whose path API returns
+        # a different inode representation.
+        return SimpleNamespace(
+            st_dev=info.st_dev,
+            st_ino=info.st_ino + 987654321,
+            st_size=info.st_size,
+            st_mode=info.st_mode,
+            st_mtime_ns=info.st_mtime_ns,
+            st_ctime_ns=info.st_ctime_ns,
+        )
+
+    monkeypatch.setattr(
+        path_type, "stat", alternate_stat
+    )
+
+    digest = c.source.file_digest(c.file)
+
+    assert digest == hashlib.sha256(
+        c.file.read_bytes()
+    ).hexdigest()
+
+
+def test_readonly_job_descriptor_identity_conflict(
+    readonly_job, monkeypatch
+):
+    c = readonly_job
+
+    original_fstat = verified.os.fstat
+    calls = []
+
+    def changed_fstat(descriptor):
+
+        info = original_fstat(descriptor)
+        calls.append(descriptor)
+
+        if len(calls) != 3:
+            return info
+
+        # Simulate a different file behind the
+        # path when the confirmation handle opens.
+        return SimpleNamespace(
+            st_dev=info.st_dev,
+            st_ino=info.st_ino + 1,
+            st_size=info.st_size,
+            st_mode=info.st_mode,
+            st_mtime_ns=info.st_mtime_ns,
+            st_ctime_ns=info.st_ctime_ns,
+        )
+
+    monkeypatch.setattr(
+        verified.os, "fstat", changed_fstat
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="JOB_FILE_CHANGED_DURING_READ",
+    ):
+        c.source.file_digest(c.file)
+
+    assert len(calls) == 3
+
+
+def test_readonly_job_removed_during_preflight(
+    readonly_job, monkeypatch
+):
+    c = readonly_job
+    identity = c.source.identity_of(c.job)
+
+    original = verified.prepare_file
+
+    def removed(*args, **kwargs):
+
+        result = original(*args, **kwargs)
+        c.file.unlink()
+
+        return result
+
+    monkeypatch.setattr(
+        verified, "prepare_file", removed
+    )
+
+    result = readonly_plan(c, identity)
+
+    assert result.status == "REVIEW"
+    assert result.reason == (
+        "IDENTITY_UNVERIFIABLE_DURING_PREFLIGHT"
+    )
+    assert result.print_authorized is False

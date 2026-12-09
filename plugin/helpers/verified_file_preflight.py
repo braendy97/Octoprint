@@ -120,3 +120,460 @@ def prepare_file(
             return review("PREFLIGHT_DIGEST_MISMATCH", digest)
 
     return result
+
+class ReadOnlyJobSource:
+    """Read-only bridge from selected job and spool to preflight.
+
+    This module does not dispatch jobs or write printer state.
+    It does not establish immutable execution of a live job.
+    """
+
+    MODEL_FIELDS = (
+        "databaseId", "code", "displayName", "vendor",
+        "material", "isActive", "isTemplate", "diameter",
+        "density", "totalWeight", "usedWeight",
+        "remainingWeight", "totalLength", "usedLength",
+        "temperature", "bedTemperature",
+        "offsetTemperature", "offsetBedTemperature",
+        "offsetEnclosureTemperature", "labels", "noteText",
+    )
+
+    def __init__(
+        self,
+        *,
+        file_manager,
+        upload_root,
+        spool_plugin,
+        registry_reader,
+        external_offsets_reader,
+        lifecycle,
+        material_core,
+        adapter,
+        policy,
+        calibration_contract,
+        material_preflight,
+        calibrated_preflight,
+        strict_inspector,
+        tool_limits,
+        bed_limits,
+        reserve_length_mm=0,
+        length_inventory_verified=False,
+    ):
+        self.file_manager = file_manager
+        self.upload_root = Path(upload_root).resolve(strict=True)
+
+        if not self.upload_root.is_dir():
+            raise ValueError("INVALID_UPLOAD_ROOT")
+
+        self.spool_plugin = spool_plugin
+        self.registry_reader = registry_reader
+        self.external_offsets_reader = external_offsets_reader
+        self.lifecycle = lifecycle
+        self.material_core = material_core
+        self.adapter = adapter
+        self.policy = policy
+        self.calibration_contract = calibration_contract
+        self.material_preflight = material_preflight
+        self.calibrated_preflight = calibrated_preflight
+        self.strict_inspector = strict_inspector
+        self.tool_limits = tuple(tool_limits)
+        self.bed_limits = tuple(bed_limits)
+        self.reserve_length_mm = reserve_length_mm
+        self.length_inventory_verified = length_inventory_verified
+
+    @staticmethod
+    def require(condition, reason):
+        if not condition:
+            raise ValueError(reason)
+
+    def file_path(self, job):
+        storage = getattr(job, "storage", None)
+        name = getattr(job, "path", None)
+
+        self.require(
+            storage == "local",
+            "UNSUPPORTED_JOB_STORAGE",
+        )
+
+        self.require(
+            isinstance(name, str) and bool(name),
+            "INVALID_JOB_PATH",
+        )
+
+        self.require(
+            "\\" not in name
+            and ":" not in name
+            and "\x00" not in name,
+            "INVALID_JOB_PATH",
+        )
+
+        parts = name.split("/")
+
+        self.require(
+            all(part not in ("", ".", "..") for part in parts),
+            "NONCANONICAL_JOB_PATH",
+        )
+
+        self.require(
+            name.lower().endswith(".gcode"),
+            "UNSUPPORTED_JOB_FILETYPE",
+        )
+
+        canonical = self.file_manager.path_in_storage(
+            "local", name
+        )
+
+        self.require(
+            canonical == name,
+            "CANONICAL_JOB_PATH_MISMATCH",
+        )
+
+        expected = self.upload_root.joinpath(*parts)
+        actual = Path(
+            self.file_manager.path_on_disk("local", name)
+        )
+
+        self.require(
+            actual.is_absolute() and actual == expected,
+            "NATIVE_FILE_PATH_MISMATCH",
+        )
+
+        candidate = self.upload_root
+
+        for part in parts:
+            candidate = candidate / part
+
+            self.require(
+                not candidate.is_symlink()
+                and not getattr(
+                    candidate, "is_junction", lambda: False
+                )(),
+                "JOB_PATH_LINK_REJECTED",
+            )
+
+        self.require(
+            actual.resolve(strict=True) == expected
+            and actual.is_file(),
+            "JOB_FILE_UNAVAILABLE",
+        )
+
+        return name, actual
+
+    @staticmethod
+    def stat_identity(info):
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def file_digest(self, path):
+        maximum = self.material_core.MAX_BYTES
+        flags = os.O_RDONLY
+
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+
+        self.require(
+            not path.is_symlink(),
+            "JOB_FILE_LINK_REJECTED",
+        )
+
+        # Compare metadata from identical APIs.
+        # Windows path.stat and descriptor fstat
+        # can expose different file identifiers.
+        path_before = path.stat()
+
+        self.require(
+            stat.S_ISREG(path_before.st_mode),
+            "INVALID_JOB_FILE_TYPE",
+        )
+
+        descriptor = os.open(path, flags)
+
+        with os.fdopen(descriptor, "rb") as stream:
+
+            before = os.fstat(stream.fileno())
+
+            self.require(
+                stat.S_ISREG(before.st_mode)
+                and 0 < before.st_size <= maximum
+                and path_before.st_size == before.st_size,
+                "INVALID_JOB_FILE_SIZE",
+            )
+
+            digest = hashlib.sha256()
+            count = 0
+
+            while True:
+
+                block = stream.read(1024 * 1024)
+
+                if not block:
+                    break
+
+                count += len(block)
+
+                self.require(
+                    count <= maximum,
+                    "JOB_FILE_TOO_LARGE",
+                )
+
+                digest.update(block)
+
+            after = os.fstat(stream.fileno())
+
+            # Keep the first handle open while opening
+            # the same path again. Check the second
+            # handle using the same metadata API.
+            self.require(
+                not path.is_symlink(),
+                "JOB_FILE_LINK_REJECTED",
+            )
+
+            second_descriptor = os.open(path, flags)
+
+            with os.fdopen(
+                second_descriptor, "rb"
+            ) as confirmation:
+
+                observed = os.fstat(
+                    confirmation.fileno()
+                )
+
+                path_after = path.stat()
+
+                self.require(
+                    stat.S_ISREG(observed.st_mode)
+                    and stat.S_ISREG(path_after.st_mode)
+                    and self.stat_identity(before)
+                    == self.stat_identity(after)
+                    == self.stat_identity(observed)
+                    and count == before.st_size,
+                    "JOB_FILE_CHANGED_DURING_READ",
+                )
+
+                self.require(
+                    self.stat_identity(path_before)
+                    == self.stat_identity(path_after)
+                    and path_after.st_size == count,
+                    "JOB_PATH_CHANGED_DURING_READ",
+                )
+
+                self.require(
+                    not path.is_symlink(),
+                    "JOB_FILE_LINK_REJECTED",
+                )
+
+        return digest.hexdigest()
+
+    def capture_spool(self):
+        import copy
+        import re
+        from collections.abc import Mapping
+        from types import SimpleNamespace
+
+        loader = getattr(
+            self.spool_plugin,
+            "loadSelectedSpools",
+            None,
+        )
+
+        self.require(
+            callable(loader),
+            "SPOOL_SELECTION_API_UNAVAILABLE",
+        )
+
+        models = loader()
+
+        self.require(
+            isinstance(models, (list, tuple)),
+            "INVALID_SELECTED_SPOOL_RESPONSE",
+        )
+
+        frozen = []
+
+        for model in models:
+            if model is None:
+                frozen.append(None)
+                continue
+
+            frozen.append({
+                key: copy.deepcopy(
+                    self.adapter.field(model, key)
+                )
+                for key in self.MODEL_FIELDS
+            })
+
+        snapshot_plugin = SimpleNamespace(
+            loadSelectedSpools=lambda: frozen
+        )
+
+        selection = self.adapter.selected_spool(
+            snapshot_plugin
+        )
+
+        self.require(
+            selection.status == "AVAILABLE",
+            selection.reason,
+        )
+
+        model = frozen[0]
+        code = model.get("code")
+
+        self.require(
+            isinstance(code, str)
+            and re.fullmatch(r"F[0-9]{4}", code)
+            and code != "F0000",
+            "INVALID_REGISTERED_ROLL_CODE",
+        )
+
+        registry = self.registry_reader()
+
+        self.require(
+            isinstance(registry, Mapping),
+            "INVALID_ROLL_REGISTRY",
+        )
+
+        registry = copy.deepcopy(dict(registry))
+        entry = registry.get(code)
+
+        self.require(
+            isinstance(entry, Mapping)
+            and entry.get("state") == "registered"
+            and str(entry.get("databaseId"))
+            == str(selection.spool.database_id),
+            "ROLL_REGISTRY_IDENTITY_MISMATCH",
+        )
+
+        calibration = (
+            self.calibration_contract.read_calibration(
+                model
+            )
+        )
+
+        return selection, model, registry, calibration
+
+    def capture(self, job):
+        import json
+        from dataclasses import asdict
+
+        name, path = self.file_path(job)
+        digest = self.file_digest(path)
+
+        selection, model, registry, calibration = (
+            self.capture_spool()
+        )
+
+        # The complete pre-start identity includes
+        # material, remaining stock and calibration.
+        # It is not a suitable running-job identity.
+        fingerprint = {
+            "storage": "local",
+            "path": name,
+            "sha256": digest,
+            "roll_code": model["code"],
+            "spool": asdict(selection.spool),
+            "calibration": asdict(calibration),
+            "registry_entry": registry[model["code"]],
+        }
+
+        encoded = json.dumps(
+            fingerprint,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+
+        identity = self.lifecycle.JobIdentity(
+            job_id=hashlib.sha256(encoded).hexdigest(),
+            sha256=digest,
+            spool_id=selection.spool.database_id,
+        )
+
+        self.require(
+            self.lifecycle.valid_job(identity),
+            "INVALID_CAPTURED_JOB_IDENTITY",
+        )
+
+        return (
+            identity, path, selection,
+            model, registry,
+        )
+
+    def identity_of(self, job):
+        return self.capture(job)[0]
+
+    def read_plan(self, job, expected, offsets):
+        def review(reason):
+            return self.material_preflight.Preflight(
+                "REVIEW",
+                reason,
+                print_authorized=False,
+            )
+
+        try:
+            if self.external_offsets_reader() is not False:
+                return review("EXTERNAL_OFFSETS_NOT_DISABLED")
+
+            identity, path, selection, model, registry = (
+                self.capture(job)
+            )
+
+            if identity != expected:
+                return review("PRESTART_IDENTITY_CHANGED")
+
+            result = prepare_file(
+                path=path,
+                selection=selection,
+                spool_model=model,
+                registry=registry,
+                material_core=self.material_core,
+                adapter=self.adapter,
+                policy=self.policy,
+                calibration_contract=self.calibration_contract,
+                material_preflight=self.material_preflight,
+                calibrated_preflight=self.calibrated_preflight,
+                strict_inspector=self.strict_inspector,
+                spoolmanager_offsets_enabled=False,
+                current_offsets=dict(offsets),
+                tool_limits=self.tool_limits,
+                bed_limits=self.bed_limits,
+                reserve_length_mm=self.reserve_length_mm,
+                length_inventory_verified=(
+                    self.length_inventory_verified
+                ),
+            )
+
+            if self.external_offsets_reader() is not False:
+                return review("EXTERNAL_OFFSETS_CHANGED")
+
+            try:
+                current_identity = self.identity_of(job)
+
+            except (OSError, ValueError, RuntimeError):
+                return review(
+                    "IDENTITY_UNVERIFIABLE_DURING_PREFLIGHT"
+                )
+
+            if current_identity != expected:
+                return review("IDENTITY_CHANGED_DURING_PREFLIGHT")
+
+            if result.print_authorized is not False:
+                return review("UNEXPECTED_PRINT_AUTHORIZATION")
+
+            if result.status == "READY_OFFLINE":
+                if (
+                    result.sha256 != expected.sha256
+                    or result.spool_id != expected.spool_id
+                ):
+                    return review("PREFLIGHT_IDENTITY_MISMATCH")
+
+            return result
+
+        except Exception:
+            return review("READ_ONLY_JOB_SOURCE_FAILED")
