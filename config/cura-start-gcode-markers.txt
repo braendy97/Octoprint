@@ -1,0 +1,7 @@
+;MV_PROFILE_VERSION=1
+;MV_MATERIAL_TYPE={material_type}
+;MV_FILAMENT_DIAMETER={material_diameter}
+;MV_NOZZLE_TEMP={material_print_temperature}
+;MV_BED_TEMP={material_bed_temperature}
+;MV_FIRST_LAYER_NOZZLE_TEMP={material_print_temperature_layer_0}
+;MV_FIRST_LAYER_BED_TEMP={material_bed_temperature_layer_0}
