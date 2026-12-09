@@ -377,9 +377,24 @@ def create_app(auth, state=None, forward=None):
 
                 if data.get("action") not in (
                     "register", "activate", "archive",
-                    "tower_prepare_quick", "tower_prepare_full"
+                    "tower_prepare_quick", "tower_prepare_full",
+                    "tower_print"
                 ):
                     flask.abort(400)
+
+                if data.get("action") == "tower_print":
+                    if (
+                        set(data) != {"action", "token", "confirmed"}
+                        or data.get("confirmed") is not True
+                        or not isinstance(data.get("token"), str)
+                        or not re.fullmatch(
+                            r"[a-f0-9]{64}", data["token"]
+                        )
+                    ):
+                        return flask.jsonify({
+                            "ok": False,
+                            "message": "Druckfreigabe ungueltig."
+                        }), 400
 
             body = json.dumps(
                 data, ensure_ascii=False
