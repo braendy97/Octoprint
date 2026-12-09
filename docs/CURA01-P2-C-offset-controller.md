@@ -36,12 +36,18 @@ not proof of authorization.
 The fresh preflight integration must account for the
 already-owned nonzero offset without ignoring conflicts.
 
-Terminal events may arrive before the printer is idle.
-This version conservatively enters RECOVERY rather than
-resetting while printing. Runtime needs deferred cleanup.
+Terminal events before idle state defer offset cleanup.
+The runtime must invoke process_deferred_terminal when
+idle state is observed. A restart during deferred cleanup
+requires recovery because the journal remains non-idle.
 
-Resume events are observations, not pre-resume vetoes.
-Runtime must validate before resuming.
+check_resume validates offsets before native resume.
+The runtime must invoke it at the actual resume boundary.
+
+owned_offset_baseline provides a virtual zero baseline
+for trusted fresh preflight while an exact owned offset
+is armed. It does not modify native offsets or establish
+exclusive ownership against external plugins.
 
 No automatic recovery clearance is implemented.
 

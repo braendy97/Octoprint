@@ -30,6 +30,7 @@ class Controller:
         self.state = lifecycle.State(phase="RECOVERY")
         self.initialized = False
         self.persistence_fault = False
+        self.deferred_terminal_job = None
 
     def result(self, status, reason):
         return self.lifecycle.outcome(
@@ -213,6 +214,11 @@ class Controller:
                     "BLOCK", "CONTROLLER_UNAVAILABLE"
                 )
 
+            if self.deferred_terminal_job is not None:
+                return self.result(
+                    "BLOCK", "TERMINAL_CLEANUP_PENDING"
+                )
+
             if self.state.phase != "ARMED":
                 return self.result(
                     "BLOCK", "JOB_NOT_ARMED"
@@ -370,6 +376,27 @@ class Controller:
                             "ACTIVE_OFFSET_CONFLICT"
                         )
 
+                if (
+                    name in self.lifecycle.TERMINAL_EVENTS
+                    and self.state.job == job
+                    and job is not None
+                    and values["printer_idle"] is not True
+                ):
+                    if not self.lifecycle.offsets_match(
+                        values["current_offsets"],
+                        self.state.tool_offset,
+                    ):
+                        return self.recovery(
+                            "TERMINAL_OFFSET_CONFLICT"
+                        )
+
+                    self.deferred_terminal_job = job
+
+                    return self.result(
+                        "PENDING",
+                        "WAITING_FOR_PRINTER_IDLE",
+                    )
+
                 transition = self.lifecycle.event(
                     self.state,
                     name,
@@ -384,7 +411,12 @@ class Controller:
                 ):
                     return transition
 
-                return self.reset_transition(transition)
+                result = self.reset_transition(transition)
+
+                if result.state.phase == "IDLE":
+                    self.deferred_terminal_job = None
+
+                return result
 
             except Exception:
                 return self.recovery(
@@ -407,3 +439,142 @@ class Controller:
                 return self.recovery(
                     "TOWER_BASELINE_UNAVAILABLE"
                 )
+
+
+    def process_deferred_terminal(self):
+        """Called by the runtime when idle state is observed."""
+        with self.lock:
+            if not self.available():
+                return self.result(
+                    "BLOCK", "CONTROLLER_UNAVAILABLE"
+                )
+
+            job = self.deferred_terminal_job
+
+            if job is None:
+                return self.result(
+                    "NOOP", "NO_DEFERRED_TERMINAL"
+                )
+
+            if (
+                self.state.phase == "RECOVERY"
+                or self.state.job != job
+            ):
+                return self.result(
+                    "REVIEW", "DEFERRED_OWNERSHIP_UNCERTAIN"
+                )
+
+            try:
+                values = self.observations()
+
+                if values[
+                    "spoolmanager_offsets_enabled"
+                ] is not False:
+                    return self.recovery(
+                        "EXTERNAL_OFFSET_CONFLICT"
+                    )
+
+                if values["printer_idle"] is not True:
+                    return self.result(
+                        "PENDING",
+                        "WAITING_FOR_PRINTER_IDLE",
+                    )
+
+                transition = self.lifecycle.request_reset(
+                    self.state,
+                    current_offsets=values["current_offsets"],
+                    printer_idle=True,
+                )
+
+                result = self.reset_transition(transition)
+
+                if result.state.phase == "IDLE":
+                    self.deferred_terminal_job = None
+
+                return result
+
+            except Exception:
+                return self.recovery(
+                    "DEFERRED_RESET_EXCEPTION"
+                )
+
+    def check_resume(self, job):
+        """Validate before resume, not after a resume event."""
+        with self.lock:
+            if not self.available():
+                return self.result(
+                    "BLOCK", "CONTROLLER_UNAVAILABLE"
+                )
+
+            if (
+                self.state.phase != "PAUSED"
+                or self.state.job != job
+                or self.deferred_terminal_job is not None
+            ):
+                return self.result(
+                    "BLOCK", "RESUME_JOB_NOT_VALID"
+                )
+
+            try:
+                values = self.observations()
+
+                if (
+                    values["printer_idle"] is not False
+                    or values[
+                        "spoolmanager_offsets_enabled"
+                    ] is not False
+                    or not self.lifecycle.offsets_match(
+                        values["current_offsets"],
+                        self.state.tool_offset,
+                    )
+                ):
+                    return self.recovery(
+                        "RESUME_CONDITIONS_CHANGED"
+                    )
+
+                return self.result(
+                    "READY_OFFLINE",
+                    "RESUME_OFFSETS_VERIFIED",
+                )
+
+            except Exception:
+                return self.recovery(
+                    "RESUME_CHECK_EXCEPTION"
+                )
+
+    def owned_offset_baseline(self, job):
+        """Return a virtual baseline for trusted revalidation.
+
+        Never changes the native offsets. Only the exact
+        currently owned tool0 correction may be excluded.
+        """
+        with self.lock:
+            if (
+                not self.available()
+                or self.state.phase != "ARMED"
+                or self.state.job != job
+                or self.deferred_terminal_job is not None
+            ):
+                raise RuntimeError(
+                    "OWNED_BASELINE_NOT_AVAILABLE"
+                )
+
+            values = self.observations()
+
+            if (
+                values["printer_idle"] is not True
+                or values[
+                    "spoolmanager_offsets_enabled"
+                ] is not False
+                or not self.lifecycle.offsets_match(
+                    values["current_offsets"],
+                    self.state.tool_offset,
+                )
+            ):
+                raise RuntimeError(
+                    "OWNED_BASELINE_CONFLICT"
+                )
+
+            result = dict(values["current_offsets"])
+            result["tool0"] = 0.0
+            return result

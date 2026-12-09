@@ -206,13 +206,18 @@ def test_terminal_before_idle(setup):
     start(ctl, port)
 
     result = ctl.event("DONE", JOB)
-    assert result.state.phase == "RECOVERY"
+    assert result.status == "PENDING"
+    assert result.state.phase == "ACTIVE"
     assert len(port.writes) == 1
 
+    assert ctl.process_deferred_terminal().status == "PENDING"
+
     port.idle = True
-    result = ctl.event("DONE", JOB)
-    assert result.state.phase == "RECOVERY"
-    assert len(port.writes) == 1
+    result = ctl.process_deferred_terminal()
+    assert result.state.phase == "IDLE"
+    assert len(port.writes) == 2
+    assert port.offsets["tool0"] == 0
+    assert journal.load(path, lc) == lc.State()
 
 
 def test_foreign_offset(setup):
@@ -536,3 +541,136 @@ def test_no_bed_write(setup):
         set(write) == {"tool0"}
         for write in port.writes
     )
+
+
+@pytest.mark.parametrize("event", [
+    "DONE", "FAILED", "CANCELLED"
+])
+def test_deferred_terminal_events(setup, event):
+    ctl, port, path = setup
+    start(ctl, port)
+
+    assert ctl.event(event, JOB).status == "PENDING"
+    assert ctl.prepare(OTHER, plan(OTHER)).status == "BLOCK"
+    assert ctl.check_tower_baseline().status == "BLOCK"
+
+    port.idle = True
+    assert ctl.process_deferred_terminal().state.phase == "IDLE"
+    assert ctl.process_deferred_terminal().status == "NOOP"
+    assert len(port.writes) == 2
+
+
+def test_deferred_foreign_offset(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("DONE", JOB)
+
+    port.offsets["tool0"] = 12
+    port.idle = True
+
+    result = ctl.process_deferred_terminal()
+    assert result.state.phase == "RECOVERY"
+    assert port.offsets["tool0"] == 12
+    assert len(port.writes) == 1
+
+
+def test_deferred_restart(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("DONE", JOB)
+
+    port.idle = True
+
+    new = controller.Controller(
+        lc, journal, path, port
+    )
+
+    assert new.initialize().state.phase == "RECOVERY"
+    assert len(port.writes) == 1
+
+
+def test_resume_before_native_resume(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("PAUSED", JOB)
+
+    result = ctl.check_resume(JOB)
+    assert result.status == "READY_OFFLINE"
+    assert result.state.phase == "PAUSED"
+    assert result.print_authorized is False
+
+
+def test_resume_foreign_job(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("PAUSED", JOB)
+
+    assert ctl.check_resume(OTHER).status == "BLOCK"
+
+
+def test_resume_external_conflict(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("PAUSED", JOB)
+    port.enabled = True
+
+    assert ctl.check_resume(JOB).state.phase == "RECOVERY"
+
+
+def test_resume_changed_offset(setup):
+    ctl, port, path = setup
+    start(ctl, port)
+    ctl.event("PAUSED", JOB)
+    port.offsets["tool0"] = 0
+
+    assert ctl.check_resume(JOB).state.phase == "RECOVERY"
+
+
+def test_owned_baseline(setup):
+    ctl, port, path = setup
+    arm(ctl)
+
+    baseline = ctl.owned_offset_baseline(JOB)
+
+    assert baseline["tool0"] == 0
+    assert baseline["bed"] == 0
+    assert port.offsets["tool0"] == -10
+    assert len(port.writes) == 1
+
+
+def test_owned_baseline_wrong_job(setup):
+    ctl, port, path = setup
+    arm(ctl)
+
+    with pytest.raises(RuntimeError):
+        ctl.owned_offset_baseline(OTHER)
+
+
+@pytest.mark.parametrize("offsets", [
+    {"tool0": 15},
+    {"tool0": -10, "bed": 5},
+    {"tool0": -10, "tool1": 5},
+])
+def test_owned_baseline_conflict(setup, offsets):
+    ctl, port, path = setup
+    arm(ctl)
+    port.offsets = offsets
+
+    with pytest.raises(RuntimeError):
+        ctl.owned_offset_baseline(JOB)
+
+
+def test_owned_baseline_external_conflict(setup):
+    ctl, port, path = setup
+    arm(ctl)
+    port.enabled = True
+
+    with pytest.raises(RuntimeError):
+        ctl.owned_offset_baseline(JOB)
+
+
+def test_owned_baseline_before_arm(setup):
+    ctl, port, path = setup
+
+    with pytest.raises(RuntimeError):
+        ctl.owned_offset_baseline(JOB)
