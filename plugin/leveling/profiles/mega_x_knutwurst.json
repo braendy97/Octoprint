@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "id": "mega_x_knutwurst_1_6_0",
+  "printer": "Anycubic Mega X",
+  "firmware": {
+    "release": "1.6.0",
+    "marlin": "2.1.2.7",
+    "asset": "MEGA_X_v1.6.0.hex",
+    "source_commit": "9dfdc192aa5254b892cafffd3d29ebae25069df3",
+    "leveling": "manual_mesh"
+  },
+  "firmware_bounds_mm": {
+    "x": [0, 310],
+    "y": [0, 310],
+    "z": [0, 305]
+  },
+  "z_steps_per_mm": 800,
+  "four_point": {
+    "A": [15, 15],
+    "B": [295, 15],
+    "C": [295, 295],
+    "D": [15, 295],
+    "M": [155, 155]
+  },
+  "mesh": {
+    "x": [10, 82.5, 155, 227.5, 300],
+    "y": [10, 82.5, 155, 227.5, 300],
+    "order": "zigzag",
+    "index_base": 0
+  },
+  "firmware_reference_heights_mm": {
+    "four_point_measurement": 0,
+    "mesh_start": 0.2,
+    "travel": 5,
+    "exit": 10
+  },
+  "z_step_options_mm": [0.01, 0.02, 0.1],
+  "temperature_presets": {
+    "PLA": {
+      "tool0": 190,
+      "bed": 60
+    }
+  },
+  "physical_acceptance": {
+    "approved": false,
+    "coordinates_verified": false,
+    "clearance_verified": false,
+    "runtime_limits_verified": false,
+    "fine_steps_verified": false
+  }
+}
