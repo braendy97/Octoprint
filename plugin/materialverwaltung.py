@@ -1807,6 +1807,44 @@ class MaterialverwaltungPlugin(
                     mobile, row
                 )
 
+                # Validate the executable candidate without
+                # uploading, selecting or starting a print.
+                module.release(mobile, row, token)
+
+                prepared_action = (
+                    'tower_prepare_quick'
+                    if plan["variant"] == "quick"
+                    else 'tower_prepare_full'
+                )
+
+                old_button = (
+                    'data-mv-tower="' + prepared_action + '">'
+                )
+
+                new_button = (
+                    'data-mv-tower="' + prepared_action + '" '
+                    'data-mv-prepared="true" '
+                    'style="background:#19763c;color:white;'
+                    'font-weight:bold">'
+                )
+
+                content = content.replace(
+                    old_button, new_button, 1
+                )
+
+                if plan["variant"] == "quick":
+                    content = content.replace(
+                        'Schnellen Heat-Tower vorbereiten</button>',
+                        'Schneller Heat-Tower vorbereitet</button>',
+                        1
+                    )
+                else:
+                    content = content.replace(
+                        'Vollstaendigen Heat-Tower vorbereiten</button>',
+                        'Vollstaendiger Heat-Tower vorbereitet</button>',
+                        1
+                    )
+
                 directory = self._mv_print_directory()
 
                 if module.request_path(
@@ -2116,7 +2154,13 @@ class MaterialverwaltungPlugin(
                     r"[a-f0-9]{64}", data["token"]
                 )
             ):
-                flask.abort(400)
+                return flask.jsonify({
+                    "ok": False,
+                    "message": (
+                        "Druckfreigabe ungueltig oder veraltet. "
+                        "Bitte Seite neu laden."
+                    )
+                }), 400
 
         if action in ("register", "archive", "tower_prepare_quick", "tower_prepare_full"):
             if not Permissions.SETTINGS.can():
@@ -2566,6 +2610,8 @@ class MaterialverwaltungPlugin(
 
             busy = true;
             result.textContent = "Bitte warten ...";
+            result.style.color = "";
+            result.scrollIntoView({block: "nearest"});
 
             try {
                 const response = await fetch(
@@ -2590,7 +2636,20 @@ class MaterialverwaltungPlugin(
                     );
                 }
 
-                const answer = await response.json();
+                let answer;
+
+                try {
+                    answer = await response.json();
+                } catch (error) {
+                    throw new Error(
+                        "Serverantwort HTTP " + response.status
+                        + ". Bitte Seite neu laden."
+                    );
+                }
+
+                if (!response.ok) {
+                    answer.ok = false;
+                }
 
                 if (name === "register") {
                     mvShowFieldErrors(answer.field_errors || {});
@@ -2603,9 +2662,14 @@ class MaterialverwaltungPlugin(
                     setTimeout(() => location.reload(), 1200);
                 }
 
+                result.scrollIntoView({block: "nearest"});
+                return answer;
+
             } catch (e) {
                 result.textContent = e.message;
                 result.style.color = "darkred";
+                result.scrollIntoView({block: "nearest"});
+                return null;
             } finally {
                 busy = false;
             }
@@ -3147,7 +3211,16 @@ class MaterialverwaltungPlugin(
 
         document.querySelectorAll("[data-mv-tower]").forEach(
             button => {
-                button.onclick = () => {
+                button.onclick = async () => {
+                    if (busy) {
+                        result.textContent =
+                            "Bitte laufenden Vorgang abwarten.";
+                        result.scrollIntoView({
+                            block: "nearest"
+                        });
+                        return;
+                    }
+
                     if (button.dataset.mvTower === "tower_print") {
                         if (!confirm(
                             "Heat-Tower jetzt wirklich drucken?\\n\\n"
@@ -3160,13 +3233,42 @@ class MaterialverwaltungPlugin(
 
                         button.disabled = true;
 
-                        action("tower_print", {
+                        button.textContent =
+                            "Druckstart wird geprueft ...";
+
+                        const answer = await action("tower_print", {
                             token: button.dataset.token,
                             confirmed: true
                         });
 
+                        if (answer && answer.ok) {
+                            button.textContent =
+                                "Druckstatus in OctoPrint pruefen";
+                        } else {
+                            button.textContent =
+                                "Start nicht bestaetigt - Seite neu laden";
+                        }
+
                     } else {
-                        action(button.dataset.mvTower);
+                        button.disabled = true;
+                        button.style.background = "#d97706";
+                        button.style.color = "white";
+                        button.textContent =
+                            "Druckdatei wird vorbereitet ...";
+
+                        const answer = await action(
+                            button.dataset.mvTower
+                        );
+
+                        if (!answer || !answer.ok) {
+                            button.style.background = "#b91c1c";
+                            button.textContent =
+                                "Vorbereitung fehlgeschlagen";
+                            button.disabled = false;
+                        } else {
+                            button.textContent =
+                                "Vorbereitung abgeschlossen";
+                        }
                     }
                 };
             }
