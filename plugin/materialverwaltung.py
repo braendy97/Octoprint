@@ -1032,7 +1032,7 @@ def mv_confirm_catalog(code, data):
 
 
 class MaterialverwaltungPlugin(
-    octoprint.plugin.BlueprintPlugin
+    octoprint.plugin.BlueprintPlugin, octoprint.plugin.SettingsPlugin
 ):
 
     def is_blueprint_protected(self):
