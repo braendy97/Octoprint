@@ -377,6 +377,17 @@ def mv_photo_gemini(image):
             "description": desc
         }
 
+    images = [image] if isinstance(image, bytes) else image
+
+    if not isinstance(images, (list, tuple)):
+        raise ValueError("Ungueltige Fotoliste.")
+
+    if not 1 <= len(images) <= 4:
+        raise ValueError("Ein bis vier Fotos erforderlich.")
+
+    if any(not isinstance(item, bytes) for item in images):
+        raise ValueError("Ungueltige Bilddaten.")
+
     payload = {
         "systemInstruction": {
             "parts": [{
@@ -397,14 +408,19 @@ def mv_photo_gemini(image):
                     "inlineData": {
                         "mimeType": "image/jpeg",
                         "data": base64.b64encode(
-                            image
+                            item
                         ).decode("ascii")
                     }
-                },
-                {
-                    "text": "Read the filament product label."
                 }
-            ]
+                for item in images
+            ] + [{
+                "text": (
+                    "Read all photos of the same filament spool together. "
+                    "Combine complementary visible facts. "
+                    "If values conflict, return null for that field. "
+                    "Do not guess."
+                )
+            }]
         }],
         "generationConfig": {
             "temperature": 0,
@@ -568,6 +584,101 @@ def mv_load_module(name):
     return module
 
 
+def mv_form_errors(data, catalog):
+    import math
+
+    errors = {}
+    values = {}
+
+    for name in catalog.NUMBER_FIELDS:
+        field = MV_FORM_MAP.get(name, name)
+        raw = data.get(field)
+
+        if raw in (None, ""):
+            continue
+
+        try:
+            if type(raw) not in (str, int, float):
+                raise ValueError()
+            value = float(raw)
+            if not math.isfinite(value):
+                raise ValueError()
+        except (ValueError, TypeError, OverflowError):
+            errors[field] = "Bitte eine gueltige Zahl eingeben."
+            continue
+
+        limits = MV_NUMBER_LIMITS.get(name)
+
+        if limits and not limits[0] <= value <= limits[1]:
+            errors[field] = (
+                f"Erlaubter Bereich: {limits[0]} bis {limits[1]}."
+            )
+            continue
+
+        values[name] = value
+
+    for name in catalog.TEXT_FIELDS:
+        field = MV_FORM_MAP.get(name, name)
+        raw = data.get(field)
+
+        if raw in (None, ""):
+            continue
+
+        if not isinstance(raw, str):
+            errors[field] = "Ungueltige Textangabe."
+        elif len(raw.strip()) > 1024:
+            errors[field] = "Text ist zu lang."
+
+    for low, high in (
+        ("nozzle_min_c", "nozzle_max_c"),
+        ("bed_min_c", "bed_max_c")
+    ):
+        if low in values and high in values:
+            if values[low] > values[high]:
+                errors[MV_FORM_MAP.get(low, low)] = "Minimum ist groesser als Maximum."
+                errors[MV_FORM_MAP.get(high, high)] = "Maximum ist kleiner als Minimum."
+
+
+    messages = {
+        "EAN_INVALID": "EAN darf nur Ziffern enthalten.",
+        "EAN_LENGTH_INVALID": "EAN muss 8, 12, 13 oder 14 Stellen haben.",
+        "EAN_CHECK_DIGIT_INVALID": "EAN-Pruefziffer stimmt nicht.",
+        "PRODUCT_URL_INVALID": "Bitte eine gueltige HTTP- oder HTTPS-Adresse eingeben.",
+        "PRODUCT_TEXT_INVALID": "Ungueltige Textangabe.",
+        "PRODUCT_TEXT_TOO_LONG": "Text ist zu lang.",
+        "PRODUCT_NUMBER_INVALID": "Bitte eine gueltige Zahl eingeben.",
+        "PRODUCT_NUMBER_OUT_OF_RANGE": "Zahl ausserhalb des erlaubten Bereichs."
+    }
+
+    for name in catalog.TEXT_FIELDS:
+        field = MV_FORM_MAP.get(name, name)
+        raw = data.get(field)
+
+        if raw in (None, "") or field in errors:
+            continue
+
+        try:
+            catalog.clean_product({name: raw})
+        except ValueError as exc:
+            errors[field] = messages.get(
+                str(exc), "Ungueltige Produktangabe."
+            )
+
+    for name, value in values.items():
+        field = MV_FORM_MAP.get(name, name)
+
+        if field in errors:
+            continue
+
+        try:
+            catalog.clean_product({name: value})
+        except ValueError as exc:
+            errors[field] = messages.get(
+                str(exc), "Ungueltige Produktangabe."
+            )
+
+    return errors
+
 def mv_product_from_form(data, catalog):
 
     product = {}
@@ -612,6 +723,81 @@ def mv_source_origin(url):
         return "manufacturer"
 
     return "third_party"
+
+
+
+def mv_registration_errors(data, catalog):
+    import math
+
+    errors = mv_form_errors(data, catalog)
+
+    for name in ("vendor", "material", "colorName"):
+        raw = data.get(name)
+
+        if not isinstance(raw, str) or not raw.strip():
+            errors[name] = "Bitte dieses Pflichtfeld ausfuellen."
+        elif len(raw.strip()) > 100:
+            errors[name] = "Maximal 100 Zeichen erlaubt."
+
+    values = {}
+
+    for name, low, high, optional in (
+        ("totalWeight", 1, 20000, False),
+        ("remainingWeight", 0.1, 20000, False),
+        ("density", 0.1, 10, True),
+        ("cost", 0, 100000, True)
+    ):
+        raw = data.get(name)
+
+        if raw in (None, ""):
+            if not optional:
+                errors[name] = "Bitte einen Wert eingeben."
+            continue
+
+        try:
+            if type(raw) not in (str, int, float):
+                raise ValueError()
+
+            value = float(raw)
+
+            if not math.isfinite(value):
+                raise ValueError()
+
+        except (ValueError, TypeError, OverflowError):
+            errors[name] = "Bitte eine gueltige Zahl eingeben."
+            continue
+
+        if not low <= value <= high:
+            errors[name] = f"Erlaubter Bereich: {low} bis {high}."
+            continue
+
+        values[name] = value
+
+    if "totalWeight" in values and "remainingWeight" in values:
+        if values["remainingWeight"] > values["totalWeight"]:
+            errors["remainingWeight"] = (
+                "Restgewicht darf das Gesamtgewicht nicht ueberschreiten."
+            )
+
+    raw = data.get("diameter_mm")
+
+    if raw not in (None, "") and "diameter_mm" not in errors:
+        try:
+            value = float(raw)
+
+            if not math.isfinite(value) or abs(value - 1.75) > 0.001:
+                errors["diameter_mm"] = (
+                    "Dieser Drucker benoetigt 1,75 mm Filament."
+                )
+        except (ValueError, TypeError, OverflowError):
+            errors["diameter_mm"] = "Ungueltiger Filamentdurchmesser."
+
+    if data.get("calibrationChoice") not in ("quick", "full", "later"):
+        errors["calibrationChoice"] = (
+            "Bitte Kalibrierungsart auswaehlen."
+        )
+
+    return errors
 
 
 def mv_complete_product(product, catalog, research):
@@ -1020,7 +1206,7 @@ class MaterialverwaltungPlugin(
 
         data = flask.request.get_json(silent=True)
 
-        if not isinstance(data, dict) or "image" not in data:
+        if not isinstance(data, dict) or not ("image" in data or "images" in data):
             return flask.jsonify({
                 "ok": False,
                 "message": "Kein Foto uebergeben."
@@ -1033,8 +1219,18 @@ class MaterialverwaltungPlugin(
             }), 409
 
         try:
-            image = mv_photo_clean(data["image"])
-            result = mv_photo_gemini(image)
+            photos = data.get("images")
+            if photos is None:
+                photos = [data.get("image")]
+
+            if not isinstance(photos, list):
+                raise ValueError("Ungueltige Fotoliste.")
+
+            if not 1 <= len(photos) <= 4:
+                raise ValueError("Ein bis vier Fotos erforderlich.")
+
+            images = [mv_photo_clean(item) for item in photos]
+            result = mv_photo_gemini(images)
 
             if self._mv_find(code) is not None or self._mv_registry().get(code):
                 return flask.jsonify({
@@ -1108,6 +1304,15 @@ class MaterialverwaltungPlugin(
 
             catalog = mv_load_module("catalog")
             research = mv_load_module("research")
+
+            errors = mv_form_errors(fields, catalog)
+
+            if errors:
+                return flask.jsonify({
+                    "ok": False,
+                    "message": "Bitte markierte Produktangaben korrigieren.",
+                    "field_errors": errors
+                }), 422
 
             product = mv_product_from_form(fields, catalog)
 
@@ -1702,7 +1907,7 @@ class MaterialverwaltungPlugin(
 
         total = number("totalWeight", 1, 20000)
         remaining = number("remainingWeight", 0.1, total)
-        density = number("density", 0.1, 10)
+        density = number("density", 0.1, 10, optional=True)
         cost = number("cost", 0, 100000, True)
 
 
@@ -1947,6 +2152,17 @@ class MaterialverwaltungPlugin(
                             "Rollennummer bereits vergeben."
                         )
 
+                    errors = mv_registration_errors(
+                        data, mv_load_module("catalog")
+                    )
+
+                    if errors:
+                        return flask.jsonify({
+                            "ok": False,
+                            "message": "Bitte markierte Eingabefelder korrigieren.",
+                            "field_errors": errors
+                        }), 422
+
                     self._mv_idle()
 
                     # Bei Fehlern bleibt eine nachvollziehbare
@@ -2182,9 +2398,9 @@ class MaterialverwaltungPlugin(
 
             <p>Dichte (g/cm3)<br>
             <input name="density" type="number"
-                min="0.1" max="10" step="any" required></p>
+                min="0.1" max="10" step="any"></p>
 
-            <small>Fehlende Dichte bitte anhand der Herstellerangaben ergaenzen.</small>
+            <small>Dichte optional. Ohne Dichte keine automatische Gewichtsberechnung. Richtwert fuer normales PLA: ca. 1,24 g/cm3 (kein Herstellerwert).</small>
 
             <h2>Weitere Herstellerangaben</h2>
             <p>Herstellerempfehlungen sind keine kalibrierten Druckparameter.</p>
@@ -2376,6 +2592,9 @@ class MaterialverwaltungPlugin(
 
                 const answer = await response.json();
 
+                if (name === "register") {
+                    mvShowFieldErrors(answer.field_errors || {});
+                }
                 result.textContent = answer.message;
                 result.style.color =
                     answer.ok ? "green" : "darkred";
@@ -2406,6 +2625,56 @@ class MaterialverwaltungPlugin(
         }
 
 
+
+
+        function mvShowFieldErrors(errors) {
+            if (!form) return;
+
+            form.querySelectorAll("[data-mv-field-error]").forEach(
+                item => item.remove()
+            );
+
+            form.querySelectorAll("[data-mv-invalid]").forEach(
+                item => {
+                    item.style.outline = item.dataset.mvOldOutline || "";
+                    item.removeAttribute("data-mv-invalid");
+                    item.removeAttribute("data-mv-old-outline");
+                    item.removeAttribute("aria-invalid");
+                }
+            );
+
+            let first = null;
+
+            for (const [name, message] of Object.entries(errors || {})) {
+                const input = form.elements.namedItem(name);
+
+                if (!(input instanceof HTMLElement)) continue;
+
+                input.dataset.mvOldOutline = input.style.outline;
+                input.dataset.mvInvalid = "1";
+                input.style.outline = "2px solid #c62828";
+                input.setAttribute("aria-invalid", "true");
+
+                const hint = document.createElement("small");
+                hint.dataset.mvFieldError = name;
+                hint.style.display = "block";
+                hint.style.color = "#c62828";
+                hint.style.fontWeight = "bold";
+                hint.setAttribute("role", "alert");
+                hint.textContent = String(message);
+
+                input.insertAdjacentElement("afterend", hint);
+
+                if (!first) first = input;
+            }
+
+            if (first) {
+                first.scrollIntoView({
+                    behavior: "smooth",
+                    block: "center"
+                });
+            }
+        }
 
         async function mvCompleteForm() {
 
@@ -2445,11 +2714,13 @@ class MaterialverwaltungPlugin(
 
                 if (!response.ok || !answer.ok) {
 
+                    mvShowFieldErrors(answer.field_errors || {});
                     throw new Error(
                         answer.message || "Recherche fehlgeschlagen."
                     );
                 }
 
+                mvShowFieldErrors({});
                 const mapping = {
                     manufacturer: "vendor",
                     color: "colorName",
@@ -2573,7 +2844,7 @@ class MaterialverwaltungPlugin(
             };
         }
 
-        async function mvPreparePhoto(file) {
+        async function mvPreparePhoto(file, maxEncoded = 1800000) {
             if (file.size > 25 * 1024 * 1024) {
                 throw new Error("Ausgangsfoto zu gross.");
             }
@@ -2618,12 +2889,12 @@ class MaterialverwaltungPlugin(
                     image, 0, 0, canvas.width, canvas.height
                 );
 
-                for (const quality of [0.88, 0.75, 0.6]) {
+                for (const quality of [0.88, 0.75, 0.6, 0.45, 0.3]) {
                     const data = canvas.toDataURL(
                         "image/jpeg", quality
                     ).split(",")[1];
 
-                    if (data && data.length <= 1800000) {
+                    if (data && data.length <= maxEncoded) {
                         return data;
                     }
                 }
@@ -2649,8 +2920,106 @@ class MaterialverwaltungPlugin(
                     form.elements.totalWeight.value;
             };
 
-            async function mvAnalyze(file) {
-                if (!file || busy) return;
+            const selectedPhotos = [];
+            const photoControls = document.createElement("div");
+            const previews = document.createElement("div");
+            const analyzeButton = document.createElement("button");
+            const clearButton = document.createElement("button");
+
+            gallery.multiple = true;
+
+            previews.style.display = "flex";
+            previews.style.flexWrap = "wrap";
+            previews.style.gap = "8px";
+
+            analyzeButton.type = "button";
+            clearButton.type = "button";
+            clearButton.textContent = "Alle Fotos entfernen";
+
+            photoControls.append(previews, analyzeButton, clearButton);
+            photoStatus.before(photoControls);
+
+            function renderPhotos() {
+                previews.replaceChildren();
+
+                selectedPhotos.forEach((item, index) => {
+                    const tile = document.createElement("div");
+                    const img = document.createElement("img");
+                    const remove = document.createElement("button");
+
+                    img.src = item.url;
+                    img.alt = "Etikettfoto " + (index + 1);
+                    img.style.width = "110px";
+                    img.style.height = "110px";
+                    img.style.objectFit = "contain";
+
+                    remove.type = "button";
+                    remove.textContent = "Entfernen";
+                    remove.style.display = "block";
+                    remove.disabled = busy;
+
+                    remove.onclick = () => {
+                        if (busy) return;
+                        URL.revokeObjectURL(item.url);
+                        selectedPhotos.splice(index, 1);
+                        renderPhotos();
+                    };
+
+                    tile.append(img, remove);
+                    previews.append(tile);
+                });
+
+                analyzeButton.textContent =
+                    selectedPhotos.length + " Foto(s) gemeinsam analysieren";
+
+                analyzeButton.disabled =
+                    busy || selectedPhotos.length === 0;
+
+                clearButton.disabled =
+                    busy || selectedPhotos.length === 0;
+
+                camera.disabled = busy || selectedPhotos.length >= 4;
+                gallery.disabled = busy || selectedPhotos.length >= 4;
+            }
+
+            function addPhotos(files) {
+                if (busy) return;
+
+                for (const file of files) {
+                    if (selectedPhotos.length >= 4) break;
+
+                    if (!file.type.startsWith("image/")) continue;
+
+                    selectedPhotos.push({
+                        file,
+                        url: URL.createObjectURL(file)
+                    });
+                }
+
+                camera.value = "";
+                gallery.value = "";
+
+                photoStatus.textContent =
+                    selectedPhotos.length + " von 4 Fotos ausgewaehlt.";
+
+                renderPhotos();
+            }
+
+            clearButton.onclick = () => {
+                if (busy) return;
+                selectedPhotos.forEach(
+                    item => URL.revokeObjectURL(item.url)
+                );
+                selectedPhotos.length = 0;
+                renderPhotos();
+            };
+
+            analyzeButton.onclick = () => mvAnalyze();
+
+            renderPhotos();
+
+            async function mvAnalyze() {
+                if (!selectedPhotos.length || busy) return;
 
                 busy = true;
                 submit.disabled = true;
@@ -2661,7 +3030,19 @@ class MaterialverwaltungPlugin(
                     "Etikett wird vorbereitet und analysiert ...";
 
                 try {
-                    const data = await mvPreparePhoto(file);
+                    renderPhotos();
+
+                    const images = [];
+
+                    const limit = Math.floor(
+                        1800000 / selectedPhotos.length
+                    );
+
+                    for (const item of selectedPhotos) {
+                        images.push(
+                            await mvPreparePhoto(item.file, limit)
+                        );
+                    }
 
                     const response = await fetch(
                         location.pathname + "/foto",
@@ -2672,7 +3053,7 @@ class MaterialverwaltungPlugin(
                                 "Content-Type": "application/json",
                                 "X-CSRF-Token": csrfToken()
                             },
-                            body: JSON.stringify({image: data})
+                            body: JSON.stringify({images})
                         }
                     );
 
@@ -2745,15 +3126,16 @@ class MaterialverwaltungPlugin(
                     gallery.disabled = false;
                     camera.value = "";
                     gallery.value = "";
+                    renderPhotos();
                 }
             }
 
             camera.addEventListener("change", () => {
-                mvAnalyze(camera.files[0]);
+                addPhotos(Array.from(camera.files));
             });
 
             gallery.addEventListener("change", () => {
-                mvAnalyze(gallery.files[0]);
+                addPhotos(Array.from(gallery.files));
             });
         }
 
