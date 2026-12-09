@@ -101,7 +101,7 @@
             bed.style.setProperty("--lv-columns", xs.length);
             bed.style.setProperty("--lv-rows", ys.length);
 
-            const values = state.running ? state.draft :
+            const values = (state.running || state.draft.length > 0) ? state.draft :
                 (state.saved || state.draft);
 
             mesh.forEach(p => {
@@ -160,7 +160,7 @@
                 state.saved.length === mesh.length &&
                 state.saved.some(value => value !== 0);
 
-            enable("activate", valid && !state.active &&
+            enable("activate", valid && !complete && !state.active &&
                 !state.stale && !state.running);
             enable("deactivate", state.active && !state.running);
             enable("show", !state.running &&
@@ -212,7 +212,7 @@
 
             role("z-position").textContent = decimal(state.z / 100);
 
-            const count = state.running ?
+            const count = (state.running || state.draft.length > 0) ?
                 state.draft.length :
                 (state.saved || state.draft).length;
 
@@ -384,7 +384,7 @@
                     break;
 
                 case "activate":
-                    if (state.saved && !state.stale && !state.running &&
+                    if (state.saved && state.draft.length === 0 && !state.stale && !state.running &&
                         state.saved.some(value => value !== 0)) {
                         state.active = true;
                         status("Mesh-Aktivierung simuliert.");

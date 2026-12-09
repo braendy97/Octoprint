@@ -92,15 +92,28 @@
             Z: <strong data-role="z-position">0,20</strong> mm
           </div>
 
-          <div class="lv-step-options" aria-label="Z-Schrittweite">
-            <button type="button" data-step="0.01" disabled>0,01</button>
-            <button type="button" data-step="0.02" disabled>0,02</button>
-            <button type="button" data-step="0.10" disabled>0,10</button>
-          </div>
+          <div class="lv-z-adjust">
 
-          <div class="lv-actions">
-            <button type="button" data-action="z-up" disabled>↑ Z</button>
-            <button type="button" data-action="z-down" disabled>↓ Z</button>
+            <button type="button"
+                    class="lv-z-arrow"
+                    data-action="z-up"
+                    aria-label="Z anheben"
+                    title="Z anheben"
+                    disabled>↑</button>
+
+            <div class="lv-step-options" aria-label="Z-Schrittweite in mm">
+              <button type="button" data-step="0.01" disabled>0,01</button>
+              <button type="button" data-step="0.02" disabled>0,02</button>
+              <button type="button" data-step="0.10" disabled>0,10</button>
+            </div>
+
+            <button type="button"
+                    class="lv-z-arrow"
+                    data-action="z-down"
+                    aria-label="Z absenken"
+                    title="Z absenken"
+                    disabled>↓</button>
+
           </div>
 
           <button type="button" class="lv-primary"

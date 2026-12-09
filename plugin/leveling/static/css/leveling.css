@@ -194,3 +194,43 @@
         margin: auto;
     }
 }
+
+
+/* Vertical Z controls: up, increments, down. */
+.lv-root .lv-z-adjust {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    width: 100%;
+    max-width: 240px;
+    margin: 12px 0;
+}
+
+.lv-root .lv-z-adjust > .lv-z-arrow {
+    width: 100%;
+    min-height: 54px;
+    margin: 0;
+    font-size: 30px;
+    font-weight: 600;
+    line-height: 1;
+    text-align: center;
+}
+
+.lv-root .lv-z-adjust .lv-step-options {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+    margin: 0;
+}
+
+.lv-root .lv-z-adjust .lv-step-options button {
+    min-width: 0;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 3px;
+    margin: 0;
+}
+
+.lv-root [data-role="mesh-controls"] [data-action="confirm"] {
+    margin-top: 12px;
+}
