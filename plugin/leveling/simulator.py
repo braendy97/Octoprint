@@ -38,6 +38,7 @@ class SimPrinter:
         self.eeprom = deepcopy(self.mesh)
         self.active = False
 
+        self.mesh_saved = False
         self.commands = []
         self.fail_on = None
 
@@ -188,3 +189,4 @@ class SimPrinter:
     def save_eeprom(self):
         self._emit("M500")
         self.eeprom = deepcopy(self.mesh)
+        self.mesh_saved = True

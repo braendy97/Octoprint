@@ -52,6 +52,7 @@ class LevelingController:
         "heat": {"tool", "bed"},
         "pla": set(),
         "cool": set(),
+        "settle_simulation": set(),
         "recover": set(),
         "reset": set(),
     }
@@ -146,6 +147,11 @@ class LevelingController:
             "mesh_stale": self.stale,
             "mesh_trusted": self.trusted_mesh is not None,
             "mesh_values": deepcopy(p.mesh),
+            "mesh_saved": p.mesh_saved,
+            "draft_values": (
+                list(self.draft.partial_snapshot())
+                if self.draft is not None else []
+            ),
             "mesh_total": len(self.mesh_points),
             "mesh_completed": (
                 self.draft.completed
@@ -606,6 +612,10 @@ class LevelingController:
                 self._abort()
 
             self.printer.set_temperature(0, 0)
+
+        elif action == "settle_simulation":
+            self._expect("IDLE", "FINISHED")
+            self.printer.settle()
 
         elif action == "recover":
             self._recover()

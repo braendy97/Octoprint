@@ -186,6 +186,13 @@ class MeshDraft:
             value == 0 for value in self._values.values()
         )
 
+    def partial_snapshot(self):
+        return tuple(
+            (point.i, point.j, self._values[(point.i, point.j)])
+            for point in self.points
+            if (point.i, point.j) in self._values
+        )
+
     def snapshot(self):
         if not self.complete:
             raise ValueError("Incomplete mesh")
