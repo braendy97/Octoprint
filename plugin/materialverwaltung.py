@@ -878,13 +878,14 @@ class MaterialverwaltungPlugin(
 
         return flask.jsonify({
             "plugin": "materialverwaltung",
-            "version": "0.5.0",
+            "version": "0.5.1",
             "qr": True,
             "labels_per_sheet": 30,
             "registration": True,
             "heat_tower_selection": True,
             "heat_tower_preparation": True,
             "heat_tower_print_approved": False,
+            "heat_tower_supervised_print_available": True,
             "photo_recognition": True,
             "automatic_completion": True,
             "product_catalog": True,
@@ -1370,9 +1371,248 @@ class MaterialverwaltungPlugin(
             current=lambda: self._mv_find(code)
         )
 
+
+    def _mv_print_module(self):
+        import hashlib
+
+        path = (
+            pathlib.Path.home()
+            / ".config/octoprint-materialverwaltung"
+            / "tower_print.py"
+        )
+
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or hashlib.sha256(path.read_bytes()).hexdigest()
+            != "b95532e98fb5a5da142de0c47a1f609323b3fcf03f1ea2ce1015ed3790f4d4e8"
+        ):
+            raise RuntimeError(
+                "Tower-Druckmodul nicht verfuegbar."
+            )
+
+        return mv_load_module("tower_print")
+
+    def _mv_print_directory(self):
+        return (
+            pathlib.Path.home()
+            / ".octoprint/data/materialverwaltung"
+            / "tower-print-requests"
+        )
+
+    def _mv_start_tower(self, row, data):
+        import math
+        from flask_login import current_user
+
+        mobile = self._mv_tower_module()
+        module = self._mv_print_module()
+        token = data["token"]
+
+        printer = self._printer
+
+        def guard():
+            self._mv_idle()
+
+            if printer.get_state_id() != "OPERATIONAL":
+                raise ValueError(
+                    "Drucker nicht im Leerlauf."
+                )
+
+            if not printer.is_ready():
+                raise ValueError(
+                    "Drucker nicht bereit."
+                )
+
+            temperatures = (
+                printer.get_current_temperatures() or {}
+            )
+
+            for name in ("tool0", "bed"):
+                target = temperatures.get(
+                    name, {}
+                ).get("target")
+
+                if (
+                    type(target) not in (int, float)
+                    or not math.isfinite(target)
+                    or target != 0
+                ):
+                    raise ValueError(
+                        "Bitte beide Heizungs-Sollwerte "
+                        "vor dem Start auf 0 setzen."
+                    )
+
+            fresh = self._mv_find(row["code"])
+            entry = (
+                self._mv_registry().get(row["code"])
+                or {}
+            )
+
+            if (
+                fresh is None
+                or entry.get("state") != "registered"
+                or str(entry.get("databaseId"))
+                != str(row["databaseId"])
+                or mobile.fingerprint(fresh)
+                != mobile.fingerprint(row)
+            ):
+                raise ValueError(
+                    "Rollendaten wurden geaendert."
+                )
+
+            selected = self._mv_selected() or {}
+
+            if str(selected.get("databaseId")) != str(
+                row["databaseId"]
+            ):
+                raise ValueError(
+                    "Bitte zuerst diese Rolle einlegen."
+                )
+
+            actual_token, _ = module.preparation(
+                mobile, fresh
+            )
+
+            if actual_token != token:
+                raise ValueError(
+                    "Vorbereitung wurde geaendert."
+                )
+
+            leveling = self._mv_api(
+                "/plugin/leveling/status"
+            )
+
+            probe = self._mv_api(
+                "/plugin/leveling/probe"
+            )
+
+            if (
+                leveling.get("state") != "LOCKED"
+                or leveling.get("live_enabled") is not False
+                or probe.get("state") == "RUNNING"
+            ):
+                raise ValueError(
+                    "Leveling oder Diagnose aktiv."
+                )
+
+        def observe(filename):
+            state = self._mv_api("/api/job")
+            file = (
+                (state.get("job") or {}).get("file")
+                or {}
+            )
+
+            return (
+                str(state.get("state", "")).lower()
+                in {"starting", "printing"}
+                and file.get("origin") == "local"
+                and (
+                    file.get("path") == filename
+                    or file.get("name") == filename
+                )
+            )
+
+        guard()
+
+        actual_token, plan = module.preparation(
+            mobile, row
+        )
+
+        if actual_token != token:
+            raise ValueError(
+                "Vorbereitung nicht mehr aktuell."
+            )
+
+        gcode = module.release(
+            mobile, row, token
+        )
+
+        filename, confirmed = module.submit(
+            row,
+            token,
+            gcode,
+            plan["variant"],
+            self._file_manager,
+            printer,
+            current_user.get_name(),
+            guard,
+            observe,
+            self._mv_print_directory(),
+        )
+
+        if confirmed:
+            return (
+                "Heat-Tower gestartet. "
+                "Bitte erste Druckschicht beobachten."
+            )
+
+        return (
+            "Druckstart angefordert, aber noch nicht "
+            "bestaetigt. Bitte OctoPrint kontrollieren "
+            "und nicht erneut starten."
+        )
+
     def _mv_tower_html(self, row):
         try:
-            return self._mv_tower_module().render(row)
+            mobile = self._mv_tower_module()
+            content = mobile.render(row)
+
+            old_notice = (
+                '<p><strong>Druckstart noch gesperrt.</strong> '
+                'Die Vorbereitung heizt den Drucker nicht auf.</p>'
+            )
+
+            new_notice = (
+                '<p>Die Vorbereitung allein startet '
+                'keinen Druck.</p>'
+            )
+
+            try:
+                module = self._mv_print_module()
+
+                token, plan = module.preparation(
+                    mobile, row
+                )
+
+                directory = self._mv_print_directory()
+
+                if module.request_path(
+                    directory, token
+                ).exists():
+                    new_notice += (
+                        '<p>Diese Vorbereitung wurde bereits '
+                        'zum Druck angefordert.</p>'
+                    )
+
+                elif (directory / "pending.json").exists():
+                    new_notice += (
+                        '<p>Offenen Druckstart bitte zuerst '
+                        'in OctoPrint kontrollieren.</p>'
+                    )
+
+                elif (
+                    Permissions.PRINT.can()
+                    and Permissions.FILES_UPLOAD.can()
+                    and Permissions.FILES_SELECT.can()
+                ):
+                    new_notice += (
+                        '<p><strong>PLA-Testdruck ohne Mesh-'
+                        'Kompensation</strong></p>'
+                        '<p><button type="button" '
+                        'data-mv-tower="tower_print" '
+                        'data-token="' + token + '" '
+                        'style="width:100%;background:#19763c;'
+                        'color:white;font-weight:bold">'
+                        'Heat-Tower jetzt drucken'
+                        '</button></p>'
+                    )
+
+            except ValueError:
+                pass
+
+            return content.replace(
+                old_notice, new_notice
+            )
         except Exception:
             self._logger.exception(
                 "Heat-Tower Anzeige nicht verfuegbar"
@@ -1621,6 +1861,30 @@ class MaterialverwaltungPlugin(
 
         action = data.get("action")
 
+        if action == "tower_print":
+            if not all(
+                permission.can()
+                for permission in (
+                    Permissions.CONTROL,
+                    Permissions.PRINT,
+                    Permissions.FILES_UPLOAD,
+                    Permissions.FILES_SELECT,
+                )
+            ):
+                flask.abort(403)
+
+            if (
+                set(data) != {
+                    "action", "token", "confirmed"
+                }
+                or data.get("confirmed") is not True
+                or not isinstance(data.get("token"), str)
+                or not re.fullmatch(
+                    r"[a-f0-9]{64}", data["token"]
+                )
+            ):
+                flask.abort(400)
+
         if action in ("register", "archive", "tower_prepare_quick", "tower_prepare_full"):
             if not Permissions.SETTINGS.can():
                 flask.abort(403)
@@ -1727,6 +1991,16 @@ class MaterialverwaltungPlugin(
                         "Heat-Tower vorbereitet. "
                         "Offline-Pruefung bestanden. "
                         "Kein Druckstart."
+                    )
+
+                elif action == "tower_print":
+                    if row is None:
+                        raise ValueError(
+                            "Rolle noch nicht registriert."
+                        )
+
+                    message = self._mv_start_tower(
+                        row, data
                     )
 
                 elif action == "activate":
@@ -2078,7 +2352,7 @@ class MaterialverwaltungPlugin(
                 result.style.color =
                     answer.ok ? "green" : "darkred";
 
-                if (answer.ok && name !== "activate") {
+                if (answer.ok && !["activate", "tower_print"].includes(name)) {
                     setTimeout(() => location.reload(), 1200);
                 }
 
@@ -2464,7 +2738,26 @@ class MaterialverwaltungPlugin(
         document.querySelectorAll("[data-mv-tower]").forEach(
             button => {
                 button.onclick = () => {
-                    action(button.dataset.mvTower);
+                    if (button.dataset.mvTower === "tower_print") {
+                        if (!confirm(
+                            "Heat-Tower jetzt wirklich drucken?\\n\\n"
+                            + "Ich bin am Drucker.\\n"
+                            + "Das Druckbett ist frei und sauber.\\n"
+                            + "Die gescannte PLA-Rolle ist eingelegt.\\n"
+                            + "Das mechanische Leveling ist erledigt.\\n"
+                            + "Ich beobachte die erste Druckschicht."
+                        )) return;
+
+                        button.disabled = true;
+
+                        action("tower_print", {
+                            token: button.dataset.token,
+                            confirmed: true
+                        });
+
+                    } else {
+                        action(button.dataset.mvTower);
+                    }
                 };
             }
         );
@@ -2493,7 +2786,7 @@ class MaterialverwaltungPlugin(
 
 
 __plugin_name__ = "Materialverwaltung"
-__plugin_version__ = "0.4.0"
+__plugin_version__ = "0.5.1"
 __plugin_pythoncompat__ = ">=3.9,<4"
 __plugin_implementation__ = MaterialverwaltungPlugin()
 
