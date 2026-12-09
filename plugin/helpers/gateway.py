@@ -378,7 +378,7 @@ def create_app(auth, state=None, forward=None):
                 if data.get("action") not in (
                     "register", "activate", "archive",
                     "tower_prepare_quick", "tower_prepare_full",
-                    "tower_print"
+                    "tower_print", "tower_result_save"
                 ):
                     flask.abort(400)
 

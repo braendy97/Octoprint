@@ -1881,9 +1881,45 @@ class MaterialverwaltungPlugin(
             except ValueError:
                 pass
 
+            result_html = ""
+
+            if (
+                Permissions.SETTINGS.can()
+                and row.get("isActive")
+                and not row.get("isTemplate")
+            ):
+                import html
+
+                current = html.escape(
+                    str(row.get("temperature") or ""),
+                    quote=True
+                )
+
+                result_html = (
+                    '<fieldset style="margin-top:16px">'
+                    '<legend>Heat-Tower auswerten</legend>'
+                    '<label for="mv-result-temp">'
+                    'Beste Duesentemperatur in Grad Celsius'
+                    '</label>'
+                    '<input id="mv-result-temp" type="number" '
+                    'min="150" max="250" step="1" '
+                    'style="width:100%;font-size:20px" '
+                    'value="' + current + '">'
+                    '<label for="mv-result-note">'
+                    'Bemerkung (optional)</label>'
+                    '<textarea id="mv-result-note" '
+                    'maxlength="500" style="width:100%">'
+                    '</textarea>'
+                    '<button type="button" id="mv-result-save" '
+                    'style="width:100%;background:#19763c;'
+                    'color:white;font-weight:bold">'
+                    'Heat-Tower Ergebnis speichern'
+                    '</button></fieldset>'
+                )
+
             return content.replace(
                 old_notice, new_notice
-            )
+            ) + result_html
         except Exception:
             self._logger.exception(
                 "Heat-Tower Anzeige nicht verfuegbar"
@@ -2055,6 +2091,127 @@ class MaterialverwaltungPlugin(
 
         return row
 
+
+    def _mv_save_tower_result(self, row, data):
+        import json
+        import math
+        from datetime import datetime, timezone
+
+        self._mv_idle()
+
+        if not row.get("isActive") or row.get("isTemplate"):
+            raise ValueError("Rolle gesperrt.")
+
+        if row.get("remainingWeight") is not None:
+            if float(row["remainingWeight"]) <= 0:
+                raise ValueError("Rolle leer.")
+
+        entry = self._mv_registry().get(row["code"]) or {}
+
+        if (
+            entry.get("state") != "registered"
+            or str(entry.get("databaseId"))
+            != str(row["databaseId"])
+        ):
+            raise ValueError("Rollenzuordnung nicht bestaetigt.")
+
+        if data.get("confirmed") is not True:
+            raise ValueError("Heat-Tower Ergebnis bitte bestaetigen.")
+
+        raw = data.get("temperature")
+
+        if type(raw) not in (int, float):
+            raise ValueError("Temperatur ungueltig.")
+
+        temperature = float(raw)
+
+        if (
+            not math.isfinite(temperature)
+            or not 150 <= temperature <= 250
+            or temperature != int(temperature)
+        ):
+            raise ValueError("Temperatur muss zwischen 150 und 250 Grad liegen.")
+
+        note = data.get("note", "")
+
+        if not isinstance(note, str) or len(note) > 500:
+            raise ValueError("Bemerkung ungueltig.")
+
+        payload = dict(row)
+
+        for field in ("labels", "noteDeltaFormat"):
+            value = payload.get(field)
+            if isinstance(value, str):
+                payload[field] = json.loads(value)
+
+        for field in ("firstUse", "lastUse", "purchasedOn"):
+            payload[field + "KO"] = payload.get(field)
+
+        labels = payload.get("labels") or []
+
+        if not isinstance(labels, list):
+            raise ValueError("Rollenlabels ungueltig.")
+
+        if "Leer" in labels:
+            raise ValueError("Rolle leer.")
+
+        labels = [
+            label for label in labels
+            if label not in (
+                "Unkalibriert",
+                "Kalibriert",
+                "Kalibrierung spaeter",
+                "Heat-Tower geplant: Schnell",
+                "Heat-Tower geplant: Vollstaendig"
+            )
+            and not str(label).startswith("Heat-Tower Ergebnis:")
+            and not str(label).startswith("Kalibriert am:")
+            and not str(label).startswith("Heat-Tower Bemerkung:")
+        ]
+
+        date = datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        )
+
+        labels.extend([
+            "Kalibriert",
+            "Heat-Tower Ergebnis: " + str(int(temperature)) + " C",
+            "Kalibriert am: " + date
+        ])
+
+        payload["temperature"] = int(temperature)
+        payload["labels"] = labels
+
+        if note.strip():
+            labels.append("Heat-Tower Bemerkung: " + note.strip())
+
+        self._mv_api(
+            "/plugin/SpoolManager/saveSpool",
+            "PUT",
+            payload
+        )
+
+        updated = self._mv_find(row["code"])
+
+        if (
+            updated is None
+            or str(updated.get("databaseId"))
+            != str(row["databaseId"])
+            or float(updated.get("temperature") or 0)
+            != temperature
+        ):
+            raise RuntimeError("Temperaturspeicherung nicht bestaetigt.")
+
+        actual_labels = updated.get("labels") or []
+
+        if isinstance(actual_labels, str):
+            actual_labels = json.loads(actual_labels)
+
+        if "Kalibriert" not in actual_labels:
+            raise RuntimeError("Kalibrierungsstatus nicht bestaetigt.")
+
+        return "Heat-Tower Ergebnis gespeichert: " + str(int(temperature)) + " C."
+
     def _mv_archive(self, row):
         import json
 
@@ -2162,7 +2319,7 @@ class MaterialverwaltungPlugin(
                     )
                 }), 400
 
-        if action in ("register", "archive", "tower_prepare_quick", "tower_prepare_full"):
+        if action in ("register", "archive", "tower_prepare_quick", "tower_prepare_full", "tower_result_save"):
             if not Permissions.SETTINGS.can():
                 flask.abort(403)
 
@@ -2280,6 +2437,12 @@ class MaterialverwaltungPlugin(
                         "Offline-Pruefung bestanden. "
                         "Kein Druckstart."
                     )
+
+                elif action == "tower_result_save":
+                    if row is None:
+                        raise ValueError("Rolle noch nicht registriert.")
+
+                    message = self._mv_save_tower_result(row, data)
 
                 elif action == "tower_print":
                     if row is None:
@@ -3273,6 +3436,55 @@ class MaterialverwaltungPlugin(
                 };
             }
         );
+
+        const towerResultSave =
+            document.getElementById("mv-result-save");
+
+        if (towerResultSave) {
+            towerResultSave.onclick = async () => {
+                if (busy) return;
+
+                const field =
+                    document.getElementById("mv-result-temp");
+
+                const temperature = Number(field.value);
+
+                if (
+                    !field.value.trim()
+                    || !Number.isInteger(temperature)
+                    || temperature < 150
+                    || temperature > 250
+                ) {
+                    result.textContent =
+                        "Bitte eine gueltige Temperatur eingeben.";
+                    field.focus();
+                    return;
+                }
+
+                const note =
+                    document.getElementById("mv-result-note").value;
+
+                if (!confirm(
+                    "Erfolgreich gedruckten Heat-Tower auswerten: "
+                    + temperature + " Grad Celsius?"
+                )) return;
+
+                towerResultSave.disabled = true;
+
+                try {
+                    const answer = await action(
+                        "tower_result_save",
+                        {temperature, note, confirmed: true}
+                    );
+
+                    if (answer && answer.ok) {
+                        location.reload();
+                    }
+                } finally {
+                    towerResultSave.disabled = false;
+                }
+            };
+        }
 
         const archive = document.getElementById("archive");
 
