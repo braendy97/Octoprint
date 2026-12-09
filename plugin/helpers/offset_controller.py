@@ -578,3 +578,350 @@ class Controller:
             result = dict(values["current_offsets"])
             result["tool0"] = 0.0
             return result
+
+def make_simulated_native_printer(
+    base_type,
+    controller,
+    identity_of,
+    read_selected,
+    read_plan,
+):
+    """Simulation of OctoPrint 2.0.3 native printer entry points.
+
+    No real printer, connection or production hook is supported.
+    """
+
+    if getattr(base_type, "simulation_only", None) is not True:
+        raise ValueError("SIMULATED_NATIVE_PRINTER_REQUIRED")
+
+    if getattr(
+        controller.port, "simulation_only", None
+    ) is not True:
+        raise ValueError("SIMULATION_PORT_REQUIRED")
+
+    class SimulatedNativePrinter(base_type):
+        simulation_only = True
+
+        def _mv_block(self, reason):
+            return controller.result("BLOCK", reason)
+
+        def _mv_identity(self):
+            job = identity_of(read_selected(self))
+
+            if not controller.lifecycle.valid_job(job):
+                raise ValueError("INVALID_SELECTED_JOB")
+
+            return job
+
+        def _mv_ready(self):
+            return (
+                self.is_ready() is True
+                and self.is_operational() is True
+                and self.is_printing() is False
+                and self.is_paused() is False
+            )
+
+        def _mv_offsets_verified(self, idle):
+            observed = controller.observations()
+
+            return (
+                observed["printer_idle"] is idle
+                and observed[
+                    "spoolmanager_offsets_enabled"
+                ] is False
+                and controller.lifecycle.offsets_match(
+                    observed["current_offsets"],
+                    controller.state.tool_offset,
+                )
+            )
+
+        def set_job(
+            self,
+            job,
+            print_after_select=False,
+            pos=None,
+            tags=None,
+            user=None,
+            *args,
+            **kwargs,
+        ):
+            with controller.lock:
+
+                if not controller.available():
+                    return self._mv_block(
+                        "CONTROLLER_UNAVAILABLE"
+                    )
+
+                if controller.state.phase != "IDLE":
+                    return self._mv_block(
+                        "JOB_SELECTION_NOT_IDLE"
+                    )
+
+                if not self._mv_ready():
+                    return self._mv_block(
+                        "NATIVE_PRINTER_NOT_READY"
+                    )
+
+                if pos is not None or args or kwargs:
+                    return self._mv_block(
+                        "SELECTION_ARGUMENTS_UNVERIFIED"
+                    )
+
+                expected = None
+
+                if print_after_select:
+                    try:
+                        expected = identity_of(job)
+
+                        if not controller.lifecycle.valid_job(
+                            expected
+                        ):
+                            return self._mv_block(
+                                "INVALID_REQUESTED_JOB"
+                            )
+
+                    except Exception:
+                        return self._mv_block(
+                            "REQUESTED_IDENTITY_UNAVAILABLE"
+                        )
+
+                try:
+                    # Explicitly suppress native implicit start.
+                    super().set_job(
+                        job,
+                        print_after_select=False,
+                        pos=None,
+                        tags=tags,
+                        user=user,
+                    )
+
+                except Exception:
+                    return self._mv_block(
+                        "NATIVE_SELECTION_EXCEPTION"
+                    )
+
+                if not print_after_select:
+                    return controller.result(
+                        "NOOP", "SELECTION_ONLY"
+                    )
+
+                try:
+                    actual = self._mv_identity()
+
+                except Exception:
+                    return self._mv_block(
+                        "SELECTED_IDENTITY_UNAVAILABLE"
+                    )
+
+                if actual != expected:
+                    return self._mv_block(
+                        "SELECTED_JOB_MISMATCH"
+                    )
+
+                # Both native start paths use the same guard.
+                return self.start_print(
+                    tags=tags,
+                    user=user,
+                )
+
+        def start_print(
+            self,
+            pos=None,
+            user=None,
+            tags=None,
+            params=None,
+            *args,
+            **kwargs,
+        ):
+            with controller.lock:
+
+                if not controller.available():
+                    return self._mv_block(
+                        "CONTROLLER_UNAVAILABLE"
+                    )
+
+                if pos is not None or params or args or kwargs:
+                    return self._mv_block(
+                        "START_ARGUMENTS_UNVERIFIED"
+                    )
+
+                if controller.state.phase not in {
+                    "IDLE", "ARMED"
+                }:
+                    return self._mv_block(
+                        "NATIVE_START_STATE_INVALID"
+                    )
+
+                if not self._mv_ready():
+                    return self._mv_block(
+                        "NATIVE_PRINTER_NOT_IDLE"
+                    )
+
+                try:
+                    job = self._mv_identity()
+
+                except Exception:
+                    if controller.state.phase == "ARMED":
+                        return controller.recovery(
+                            "ARMED_IDENTITY_UNAVAILABLE"
+                        )
+
+                    return self._mv_block(
+                        "SELECTED_IDENTITY_UNAVAILABLE"
+                    )
+
+                try:
+                    if controller.state.phase == "IDLE":
+
+                        initial_plan = read_plan(
+                            self,
+                            job,
+                            controller.observations()[
+                                "current_offsets"
+                            ],
+                        )
+
+                        if self._mv_identity() != job:
+                            return self._mv_block(
+                                "IDENTITY_CHANGED_BEFORE_APPLY"
+                            )
+
+                        armed = controller.prepare(
+                            job, initial_plan
+                        )
+
+                        if (
+                            armed.status != "READY_OFFLINE"
+                            or armed.state.phase != "ARMED"
+                        ):
+                            return armed
+
+                    if controller.state.job != job:
+                        return controller.recovery(
+                            "ARMED_NATIVE_JOB_MISMATCH"
+                        )
+
+                    baseline = controller.owned_offset_baseline(
+                        job
+                    )
+
+                    fresh_plan = read_plan(
+                        self, job, baseline
+                    )
+
+                    if self._mv_identity() != job:
+                        return controller.recovery(
+                            "IDENTITY_CHANGED_BEFORE_START"
+                        )
+
+                    checked = controller.check_start(
+                        job, fresh_plan
+                    )
+
+                    if (
+                        checked.status != "READY_OFFLINE"
+                        or checked.state.phase != "START_PENDING"
+                    ):
+                        return checked
+
+                    if self._mv_identity() != job:
+                        return controller.recovery(
+                            "IDENTITY_CHANGED_AFTER_START_CHECK"
+                        )
+
+                    if not self._mv_ready():
+                        return controller.recovery(
+                            "NATIVE_STATE_CHANGED_BEFORE_START"
+                        )
+
+                    if not self._mv_offsets_verified(True):
+                        return controller.recovery(
+                            "OFFSETS_CHANGED_BEFORE_DISPATCH"
+                        )
+
+                    # Dispatch to simulated native base only.
+                    super().start_print(
+                        pos=None,
+                        user=user,
+                        tags=tags,
+                        params=params,
+                    )
+
+                    # Native return is not proof of print start.
+                    return controller.result(
+                        "PENDING",
+                        "SIMULATED_START_DISPATCHED",
+                    )
+
+                except Exception:
+                    return controller.recovery(
+                        "NATIVE_START_EXCEPTION"
+                    )
+
+        def resume_print(
+            self,
+            user=None,
+            tags=None,
+            params=None,
+            *args,
+            **kwargs,
+        ):
+            with controller.lock:
+
+                if not controller.available():
+                    return self._mv_block(
+                        "CONTROLLER_UNAVAILABLE"
+                    )
+
+                if params or args or kwargs:
+                    return self._mv_block(
+                        "RESUME_ARGUMENTS_UNVERIFIED"
+                    )
+
+                if (
+                    self.is_operational() is not True
+                    or self.is_paused() is not True
+                ):
+                    return self._mv_block(
+                        "NATIVE_PRINTER_NOT_PAUSED"
+                    )
+
+                try:
+                    job = self._mv_identity()
+
+                    checked = controller.check_resume(job)
+
+                    if checked.status != "READY_OFFLINE":
+                        return checked
+
+                    if self._mv_identity() != job:
+                        return controller.recovery(
+                            "IDENTITY_CHANGED_BEFORE_RESUME"
+                        )
+
+                    if (
+                        self.is_operational() is not True
+                        or self.is_paused() is not True
+                        or not self._mv_offsets_verified(False)
+                    ):
+                        return controller.recovery(
+                            "RESUME_STATE_CHANGED_BEFORE_DISPATCH"
+                        )
+
+                    super().resume_print(
+                        user=user,
+                        tags=tags,
+                        params=params,
+                    )
+
+                    return controller.result(
+                        "PENDING",
+                        "SIMULATED_RESUME_DISPATCHED",
+                    )
+
+                except Exception:
+                    return controller.recovery(
+                        "NATIVE_RESUME_EXCEPTION"
+                    )
+
+    return SimulatedNativePrinter

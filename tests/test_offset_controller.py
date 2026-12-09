@@ -674,3 +674,326 @@ def test_owned_baseline_before_arm(setup):
 
     with pytest.raises(RuntimeError):
         ctl.owned_offset_baseline(JOB)
+
+class FakeNativePrinter:
+    simulation_only = True
+
+    def __init__(self):
+        self.selected = None
+        self.selection_calls = []
+        self.start_calls = []
+        self.resume_calls = []
+        self.ready = True
+        self.operational = True
+        self.printing = False
+        self.paused = False
+        self.ignore_selection = False
+        self.fail_start = False
+
+    def is_ready(self):
+        return self.ready
+
+    def is_operational(self):
+        return self.operational
+
+    def is_printing(self):
+        return self.printing
+
+    def is_paused(self):
+        return self.paused
+
+    def set_job(
+        self,
+        job,
+        print_after_select=False,
+        **kwargs,
+    ):
+        self.selection_calls.append(
+            (job, print_after_select)
+        )
+
+        if not self.ignore_selection:
+            self.selected = job
+
+        if print_after_select:
+            raise AssertionError(
+                "Implicit native start is forbidden"
+            )
+
+    def start_print(self, **kwargs):
+        self.start_calls.append(kwargs)
+
+        if self.fail_start:
+            raise OSError("Simulated start failure")
+
+    def resume_print(self, **kwargs):
+        self.resume_calls.append(kwargs)
+
+
+@pytest.fixture
+def native_entry(setup):
+    ctl, port, path = setup
+    reads = []
+    changes = {}
+
+    def read_plan(native, job, baseline):
+        reads.append((job, dict(baseline)))
+
+        if changes.get("swap_on_read") == len(reads):
+            native.selected = OTHER
+
+        if changes.get("conflict_on_read") == len(reads):
+            port.offsets["tool0"] = 9
+
+        if changes.get("block_on_read") == len(reads):
+            return plan(job, status="BLOCK")
+
+        if changes.get("different_plan") == len(reads):
+            return plan(job, tool_offset=-20)
+
+        return plan(job)
+
+    cls = controller.make_simulated_native_printer(
+        FakeNativePrinter,
+        ctl,
+        lambda job: job,
+        lambda native: native.selected,
+        read_plan,
+    )
+
+    return cls(), ctl, port, reads, changes
+
+
+def test_native_entry_rejects_real_base(setup):
+    ctl, port, path = setup
+
+    class RealBase:
+        simulation_only = False
+
+    with pytest.raises(
+        ValueError,
+        match="SIMULATED_NATIVE_PRINTER_REQUIRED",
+    ):
+        controller.make_simulated_native_printer(
+            RealBase,
+            ctl,
+            lambda job: job,
+            lambda native: None,
+            lambda *args: None,
+        )
+
+
+def test_native_selection_only(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    result = native.set_job(JOB)
+
+    assert result.status == "NOOP"
+    assert native.selection_calls == [(JOB, False)]
+    assert native.start_calls == []
+    assert port.writes == []
+    assert reads == []
+
+
+@pytest.mark.parametrize("immediate", [False, True])
+def test_native_start_paths(native_entry, immediate):
+    native, ctl, port, reads, changes = native_entry
+
+    if immediate:
+        result = native.set_job(
+            JOB,
+            print_after_select=True,
+            user="test",
+        )
+    else:
+        native.set_job(JOB)
+        result = native.start_print(user="test")
+
+    assert result.status == "PENDING"
+    assert ctl.state.phase == "START_PENDING"
+    assert result.print_authorized is False
+    assert native.selection_calls == [(JOB, False)]
+    assert len(native.start_calls) == 1
+    assert len(reads) == 2
+    assert reads[1][1]["tool0"] == 0
+    assert port.offsets["tool0"] == -10
+
+
+def test_native_selection_mismatch(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    native.selected = OTHER
+    native.ignore_selection = True
+
+    result = native.set_job(
+        JOB, print_after_select=True
+    )
+
+    assert result.status == "BLOCK"
+    assert result.reason == "SELECTED_JOB_MISMATCH"
+    assert native.start_calls == []
+    assert port.writes == []
+
+
+def test_native_missing_selection(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    result = native.start_print()
+
+    assert result.status == "BLOCK"
+    assert native.start_calls == []
+    assert port.writes == []
+
+
+def test_native_blocked_initial_plan(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    changes["block_on_read"] = 1
+
+    native.set_job(JOB)
+    result = native.start_print()
+
+    assert result.status == "BLOCK"
+    assert native.start_calls == []
+    assert port.writes == []
+
+
+def test_native_changed_identity_before_apply(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    changes["swap_on_read"] = 1
+
+    native.set_job(JOB)
+    result = native.start_print()
+
+    assert result.status == "BLOCK"
+    assert native.start_calls == []
+    assert port.writes == []
+
+
+def test_native_changed_identity_after_apply(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    changes["swap_on_read"] = 2
+
+    native.set_job(JOB)
+    result = native.start_print()
+
+    assert result.status == "REVIEW"
+    assert ctl.state.phase == "RECOVERY"
+    assert native.start_calls == []
+
+
+def test_native_changed_fresh_plan(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    changes["different_plan"] = 2
+
+    native.set_job(JOB)
+    result = native.start_print()
+
+    assert result.status == "REVIEW"
+    assert ctl.state.phase == "RECOVERY"
+    assert native.start_calls == []
+
+
+def test_native_offset_conflict(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    changes["conflict_on_read"] = 2
+
+    native.set_job(JOB)
+    result = native.start_print()
+
+    assert result.status == "REVIEW"
+    assert ctl.state.phase == "RECOVERY"
+    assert native.start_calls == []
+
+
+def test_native_duplicate_start(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    native.set_job(JOB)
+
+    assert native.start_print().status == "PENDING"
+    assert native.start_print().status == "BLOCK"
+    assert len(native.start_calls) == 1
+
+
+def test_native_start_exception(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    native.fail_start = True
+    native.set_job(JOB)
+
+    result = native.start_print()
+
+    assert result.status == "REVIEW"
+    assert ctl.state.phase == "RECOVERY"
+
+    # Ambiguous start: never retry or blindly reset.
+    assert len(native.start_calls) == 1
+    assert port.offsets["tool0"] == -10
+
+    assert native.start_print().status == "BLOCK"
+    assert len(native.start_calls) == 1
+
+
+def test_native_positioned_start_rejected(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    native.set_job(JOB)
+    result = native.start_print(pos=100)
+
+    assert result.status == "BLOCK"
+    assert native.start_calls == []
+    assert port.writes == []
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_native_resume(native_entry, conflict):
+    native, ctl, port, reads, changes = native_entry
+
+    native.set_job(JOB)
+    assert native.start_print().status == "PENDING"
+
+    port.idle = False
+
+    assert ctl.event(
+        "STARTED", JOB
+    ).state.phase == "ACTIVE"
+
+    assert ctl.event(
+        "PAUSED", JOB
+    ).state.phase == "PAUSED"
+
+    native.ready = False
+    native.paused = True
+
+    if conflict:
+        port.offsets["tool0"] = -5
+
+    result = native.resume_print()
+
+    if conflict:
+        assert result.status == "REVIEW"
+        assert native.resume_calls == []
+        assert ctl.state.phase == "RECOVERY"
+    else:
+        assert result.status == "PENDING"
+        assert len(native.resume_calls) == 1
+        assert port.offsets["tool0"] == -10
+
+
+def test_native_tower_baseline_unchanged(native_entry):
+    native, ctl, port, reads, changes = native_entry
+
+    baseline = ctl.check_tower_baseline()
+
+    assert baseline.status == "READY_OFFLINE"
+    assert port.writes == []
+
+    native.set_job(JOB)
+
+    assert native.start_print().status == "PENDING"
+    assert ctl.check_tower_baseline().status == "BLOCK"
