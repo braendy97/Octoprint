@@ -674,3 +674,152 @@ class ReadOnlyJobSource:
 
         except Exception:
             return False
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def sealed_execution_snapshot(
+    path, expected_sha256, max_bytes
+):
+    """Linux-only immutable byte snapshot for offline testing.
+
+    Not a production dispatch mechanism. The descriptor must
+    remain open throughout the reader lifetime.
+    """
+
+    import re
+    import sys
+
+    if (
+        not sys.platform.startswith("linux")
+        or not hasattr(os, "memfd_create")
+        or not hasattr(os, "MFD_ALLOW_SEALING")
+    ):
+        raise RuntimeError("SEALED_SNAPSHOT_UNSUPPORTED")
+
+    import fcntl
+
+    if (
+        not isinstance(expected_sha256, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256)
+        or type(max_bytes) is not int
+        or max_bytes <= 0
+    ):
+        raise ValueError("INVALID_SNAPSHOT_ARGUMENTS")
+
+    path = Path(path)
+
+    if path.is_symlink():
+        raise ValueError("SNAPSHOT_SOURCE_LINK_REJECTED")
+
+    target_fd = os.memfd_create(
+        "mv-verified-gcode",
+        os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+    )
+
+    try:
+        flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | os.O_NONBLOCK
+            | os.O_CLOEXEC
+        )
+
+        source_fd = os.open(path, flags)
+
+        with os.fdopen(source_fd, "rb") as stream:
+
+            before = os.fstat(stream.fileno())
+
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or not 0 < before.st_size <= max_bytes
+            ):
+                raise ValueError("INVALID_SNAPSHOT_SOURCE_SIZE")
+
+            digest = hashlib.sha256()
+            count = 0
+
+            while True:
+                block = stream.read(1024 * 1024)
+
+                if not block:
+                    break
+
+                count += len(block)
+
+                if count > max_bytes:
+                    raise ValueError("SNAPSHOT_TOO_LARGE")
+
+                digest.update(block)
+                view = memoryview(block)
+
+                while view:
+                    written = os.write(target_fd, view)
+
+                    if written <= 0:
+                        raise OSError("SNAPSHOT_WRITE_FAILED")
+
+                    view = view[written:]
+
+            after = os.fstat(stream.fileno())
+
+            if (
+                ReadOnlyJobSource.stat_identity(before)
+                != ReadOnlyJobSource.stat_identity(after)
+                or count != before.st_size
+            ):
+                raise ValueError(
+                    "SNAPSHOT_SOURCE_CHANGED_DURING_READ"
+                )
+
+        if digest.hexdigest() != expected_sha256:
+            raise ValueError("SNAPSHOT_DIGEST_MISMATCH")
+
+        seals = (
+            fcntl.F_SEAL_WRITE
+            | fcntl.F_SEAL_GROW
+            | fcntl.F_SEAL_SHRINK
+            | fcntl.F_SEAL_SEAL
+        )
+
+        fcntl.fcntl(
+            target_fd,
+            fcntl.F_ADD_SEALS,
+            seals,
+        )
+
+        observed = fcntl.fcntl(
+            target_fd, fcntl.F_GET_SEALS
+        )
+
+        if observed & seals != seals:
+            raise RuntimeError("SNAPSHOT_SEAL_FAILED")
+
+        os.lseek(target_fd, 0, os.SEEK_SET)
+
+        snapshot = Path("/proc/self/fd") / str(target_fd)
+
+        if not snapshot.is_file():
+            raise RuntimeError("SNAPSHOT_DESCRIPTOR_UNAVAILABLE")
+
+        # Verify the exact bytes that the native reader can open.
+        verification = hashlib.sha256()
+
+        with snapshot.open("rb") as stream:
+            while True:
+                block = stream.read(1024 * 1024)
+
+                if not block:
+                    break
+
+                verification.update(block)
+
+        if verification.hexdigest() != expected_sha256:
+            raise RuntimeError("SEALED_SNAPSHOT_DIGEST_MISMATCH")
+
+        yield snapshot
+
+    finally:
+        os.close(target_fd)
