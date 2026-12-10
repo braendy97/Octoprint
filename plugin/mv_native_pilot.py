@@ -33,11 +33,11 @@ MODULE_NAMES = (
     "native_pilot",
 )
 
-APPROVED_PATH = "AI3MX_Schl\u00fcsselanh\u00e4nger.gcode"
+APPROVED_PATH = "AI3MX_Schluesselanhaenger_NoMesh.gcode"
 
 APPROVED_SHA256 = (
-    "cf2ebb7f56d22b2af2f65d5ed671cfba3"
-    "55c4aa71661b5f57b5c2c49de416f04"
+    "2fb969d94df245b5818f1877d4f68d26"
+    "d2b8a090fe4f4e94ad42eb85c71ebdd3"
 )
 
 APPROVED_SPOOL_ID = 1
@@ -51,7 +51,7 @@ OFFSET_SETTINGS = (
 BUNDLE = (
     Path.home()
     / ".config/octoprint-materialverwaltung"
-    / "native-pilot-D4"
+    / "native-pilot-D7"
 )
 
 FACTORY_PRINTER = None
