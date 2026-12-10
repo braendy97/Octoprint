@@ -577,3 +577,100 @@ class ReadOnlyJobSource:
 
         except Exception:
             return review("READ_ONLY_JOB_SOURCE_FAILED")
+
+    def _runtime_fingerprint(self, captured):
+        """Stable material identity without consumed inventory."""
+
+        import json
+        from dataclasses import asdict
+
+        identity, path, selection, model, registry = captured
+
+        calibration = (
+            self.calibration_contract.read_calibration(model)
+        )
+
+        self.require(
+            calibration.confirmed is True,
+            "RUNTIME_CALIBRATION_UNCONFIRMED",
+        )
+
+        self.require(
+            self.external_offsets_reader() is False,
+            "RUNTIME_EXTERNAL_OFFSETS_UNVERIFIED",
+        )
+
+        spool = asdict(selection.spool)
+
+        # These fields may change through normal consumption.
+        # All other material properties remain bound.
+        for key in (
+            "used_weight_g",
+            "remaining_weight_g",
+            "used_length_mm",
+            "remaining_length_mm",
+        ):
+            spool.pop(key)
+
+        payload = {
+            "version": 1,
+            "storage": "local",
+            "path": str(path),
+            "sha256": identity.sha256,
+            "roll_code": model["code"],
+            "spool": spool,
+            "calibration": asdict(calibration),
+            "registry_entry": registry[model["code"]],
+        }
+
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+
+        return hashlib.sha256(encoded).hexdigest()
+
+    def capture_runtime(self, job, expected):
+        """Bind runtime token to the exact approved prestart job."""
+
+        captured = self.capture(job)
+
+        self.require(
+            captured[0] == expected,
+            "RUNTIME_PRESTART_IDENTITY_CHANGED",
+        )
+
+        return self._runtime_fingerprint(captured)
+
+    def verify_runtime(self, job, expected, token):
+        """Read-only runtime verification. Never authorizes print."""
+
+        import hmac
+        import re
+
+        try:
+            if (
+                not self.lifecycle.valid_job(expected)
+                or not isinstance(token, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", token)
+            ):
+                return False
+
+            captured = self.capture(job)
+            current = captured[0]
+
+            if (
+                current.sha256 != expected.sha256
+                or current.spool_id != expected.spool_id
+            ):
+                return False
+
+            observed = self._runtime_fingerprint(captured)
+
+            return hmac.compare_digest(token, observed)
+
+        except Exception:
+            return False

@@ -819,3 +819,212 @@ def test_readonly_job_removed_during_preflight(
         "IDENTITY_UNVERIFIABLE_DURING_PREFLIGHT"
     )
     assert result.print_authorized is False
+
+def make_runtime_printer(context):
+    c = context
+    n = c.native
+    port = n.Port()
+
+    ctl = n.controller.Controller(
+        n.lc,
+        n.journal,
+        c.tmp_path / "runtime-controller.json",
+        port,
+    )
+
+    assert ctl.initialize().status == "READY_OFFLINE"
+
+    printer_type = (
+        n.controller.make_simulated_native_printer(
+            n.FakeNativePrinter,
+            ctl,
+            c.source.identity_of,
+            lambda printer: printer.selected,
+            lambda printer, identity, offsets:
+                c.source.read_plan(
+                    printer.selected, identity, offsets
+                ),
+            runtime_capture=c.source.capture_runtime,
+            runtime_verify=c.source.verify_runtime,
+        )
+    )
+
+    return printer_type(), ctl, port
+
+
+def pause_runtime_printer(c, immediate=False):
+    printer, ctl, port = make_runtime_printer(c)
+
+    if immediate:
+        result = printer.set_job(
+            c.job, print_after_select=True
+        )
+    else:
+        printer.set_job(c.job)
+        result = printer.start_print()
+
+    assert result.status == "PENDING", result
+    assert result.print_authorized is False
+
+    original = ctl.state.job
+
+    port.idle = False
+
+    assert ctl.event(
+        "STARTED", original
+    ).state.phase == "ACTIVE"
+
+    assert ctl.event(
+        "PAUSED", original
+    ).state.phase == "PAUSED"
+
+    printer.ready = False
+    printer.paused = True
+
+    return printer, ctl, port, original
+
+
+@pytest.mark.parametrize("immediate", [False, True])
+def test_runtime_identity_normal_consumption(
+    readonly_job, immediate
+):
+    c = readonly_job
+
+    printer, ctl, port, original = pause_runtime_printer(
+        c, immediate
+    )
+
+    c.model["usedWeight"] = 225
+    c.model["remainingWeight"] = 775
+
+    # Full prestart identity has changed.
+    assert c.source.identity_of(c.job) != original
+
+    assert readonly_plan(
+        c, original
+    ).status != "READY_OFFLINE"
+
+    # But a valid running-job identity remains.
+    result = printer.resume_print()
+
+    assert result.status == "PENDING", result
+    assert result.print_authorized is False
+    assert len(printer.resume_calls) == 1
+    assert ctl.state.job == original
+    assert port.offsets["tool0"] == -10
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "roll",
+        "file",
+        "calibration",
+        "material",
+        "archive",
+        "empty",
+        "external",
+        "registry",
+    ],
+)
+def test_runtime_identity_change_blocks(
+    readonly_job, change
+):
+    c = readonly_job
+
+    printer, ctl, port, original = pause_runtime_printer(c)
+
+    if change == "roll":
+        c.model["databaseId"] = 456
+        c.registry["F0123"]["databaseId"] = 456
+
+    elif change == "file":
+        c.file.write_bytes(
+            c.file.read_bytes() + b"\n; changed"
+        )
+
+    elif change == "calibration":
+        c.model["labels"][2] = (
+            "Kalibriert am: 2026-12-10T01:00:00+00:00"
+        )
+
+    elif change == "material":
+        c.model["material"] = "PETG"
+
+    elif change == "archive":
+        c.model["isActive"] = False
+
+    elif change == "empty":
+        c.model["remainingWeight"] = 0
+        c.model["usedWeight"] = 1000
+
+    elif change == "external":
+        c.external["enabled"] = True
+
+    elif change == "registry":
+        c.registry["F0123"]["state"] = "archived"
+
+    result = printer.resume_print()
+
+    assert result.status in ("BLOCK", "REVIEW")
+    assert result.print_authorized is False
+    assert printer.resume_calls == []
+    assert port.offsets["tool0"] == -10
+
+
+def test_runtime_identity_missing_binding(
+    readonly_job
+):
+    c = readonly_job
+
+    printer, ctl, port, original = pause_runtime_printer(c)
+
+    # Simulate loss of the in-memory runtime context.
+    another = type(printer)()
+    another.selected = c.job
+    another.ready = False
+    another.paused = True
+
+    result = another.resume_print()
+
+    assert result.status in ("BLOCK", "REVIEW")
+    assert result.print_authorized is False
+    assert another.resume_calls == []
+
+
+def test_runtime_identity_callback_pair_required(
+    readonly_job
+):
+    c = readonly_job
+
+    printer, ctl, port = make_runtime_printer(c)
+    n = c.native
+
+    with pytest.raises(
+        ValueError,
+        match="RUNTIME_CALLBACK_PAIR_REQUIRED",
+    ):
+        n.controller.make_simulated_native_printer(
+            n.FakeNativePrinter,
+            ctl,
+            c.source.identity_of,
+            lambda printer: printer.selected,
+            lambda *args: None,
+            runtime_capture=c.source.capture_runtime,
+        )
+
+
+def test_runtime_identity_stale_prestart_rejected(
+    readonly_job
+):
+    c = readonly_job
+    original = c.source.identity_of(c.job)
+
+    c.model["usedWeight"] = 225
+    c.model["remainingWeight"] = 775
+
+    with pytest.raises(
+        ValueError,
+        match="RUNTIME_PRESTART_IDENTITY_CHANGED",
+    ):
+        c.source.capture_runtime(c.job, original)

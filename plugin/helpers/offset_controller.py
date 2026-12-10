@@ -585,6 +585,8 @@ def make_simulated_native_printer(
     identity_of,
     read_selected,
     read_plan,
+    runtime_capture=None,
+    runtime_verify=None,
 ):
     """Simulation of OctoPrint 2.0.3 native printer entry points.
 
@@ -599,8 +601,38 @@ def make_simulated_native_printer(
     ) is not True:
         raise ValueError("SIMULATION_PORT_REQUIRED")
 
+    if (runtime_capture is None) != (runtime_verify is None):
+        raise ValueError("RUNTIME_CALLBACK_PAIR_REQUIRED")
+
+    if runtime_capture is not None and not (
+        callable(runtime_capture) and callable(runtime_verify)
+    ):
+        raise ValueError("INVALID_RUNTIME_CALLBACKS")
+
     class SimulatedNativePrinter(base_type):
         simulation_only = True
+        _mv_runtime_binding = None
+
+        def _mv_resume_identity(self):
+            if runtime_verify is None:
+                return self._mv_identity()
+
+            binding = self._mv_runtime_binding
+
+            if (
+                binding is None
+                or binding[0] != controller.state.job
+            ):
+                raise ValueError("RUNTIME_BINDING_UNAVAILABLE")
+
+            original_job, token = binding
+
+            if runtime_verify(
+                read_selected(self), original_job, token
+            ) is not True:
+                raise ValueError("RUNTIME_IDENTITY_CHANGED")
+
+            return original_job
 
         def _mv_block(self, reason):
             return controller.result("BLOCK", reason)
@@ -773,6 +805,8 @@ def make_simulated_native_printer(
                 try:
                     if controller.state.phase == "IDLE":
 
+                        self._mv_runtime_binding = None
+
                         initial_plan = read_plan(
                             self,
                             job,
@@ -839,6 +873,37 @@ def make_simulated_native_printer(
                             "OFFSETS_CHANGED_BEFORE_DISPATCH"
                         )
 
+                    if runtime_capture is not None:
+
+                        token = runtime_capture(
+                            read_selected(self), job
+                        )
+
+                        if not token:
+                            return controller.recovery(
+                                "RUNTIME_TOKEN_UNAVAILABLE"
+                            )
+
+                        if (
+                            self._mv_identity() != job
+                            or runtime_verify(
+                                read_selected(self), job, token
+                            ) is not True
+                        ):
+                            return controller.recovery(
+                                "RUNTIME_BINDING_CHANGED"
+                            )
+
+                        if (
+                            not self._mv_ready()
+                            or not self._mv_offsets_verified(True)
+                        ):
+                            return controller.recovery(
+                                "STATE_CHANGED_DURING_RUNTIME_BINDING"
+                            )
+
+                        self._mv_runtime_binding = (job, token)
+
                     # Dispatch to simulated native base only.
                     super().start_print(
                         pos=None,
@@ -887,14 +952,14 @@ def make_simulated_native_printer(
                     )
 
                 try:
-                    job = self._mv_identity()
+                    job = self._mv_resume_identity()
 
                     checked = controller.check_resume(job)
 
                     if checked.status != "READY_OFFLINE":
                         return checked
 
-                    if self._mv_identity() != job:
+                    if self._mv_resume_identity() != job:
                         return controller.recovery(
                             "IDENTITY_CHANGED_BEFORE_RESUME"
                         )
