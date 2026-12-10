@@ -1,7 +1,8 @@
-"""Serialized offset controller for offline integration tests.
+"""Serialized offset controller with explicit native port mode.
 
-The supplied port must be a simulation. This module does
-not register OctoPrint hooks or authorize physical printing.
+Simulation remains the default. Native mode requires the
+dedicated connection-bound adapter. This module does not
+register OctoPrint hooks or authorize physical printing.
 """
 
 from threading import RLock
@@ -17,9 +18,21 @@ class Controller:
         journal,
         path,
         port,
+        *,
+        native_mode=False,
     ):
-        if getattr(port, "simulation_only", None) is not True:
-            raise ValueError("SIMULATION_PORT_REQUIRED")
+        if native_mode is True:
+            if type(port) is not NativeOffsetPort:
+                raise ValueError("NATIVE_OFFSET_PORT_REQUIRED")
+
+        elif native_mode is False:
+            if getattr(port, "simulation_only", None) is not True:
+                raise ValueError("SIMULATION_PORT_REQUIRED")
+
+        else:
+            raise ValueError("INVALID_CONTROLLER_MODE")
+
+        self.native_mode = native_mode
 
         self.lifecycle = lifecycle
         self.journal = journal
@@ -990,3 +1003,139 @@ def make_simulated_native_printer(
                     )
 
     return SimulatedNativePrinter
+
+class NativeOffsetPort:
+    """Connection-bound OctoPrint offset adapter.
+
+    Explicit opt-in only. This class is not registered
+    with the live OctoPrint runtime by this module.
+    """
+
+    simulation_only = False
+
+    def __init__(self, printer, external_offsets_reader):
+
+        if not callable(external_offsets_reader):
+            raise ValueError("INVALID_EXTERNAL_OFFSET_READER")
+
+        self.printer = printer
+        self.external_reader = external_offsets_reader
+        self.connection = getattr(printer, "_connection", None)
+        self.invalidated = False
+
+        self._connection()
+
+    def _connection(self):
+
+        if self.invalidated:
+            raise RuntimeError("NATIVE_PORT_INVALIDATED")
+
+        if (
+            self.connection is None
+            or getattr(self.printer, "_connection", None)
+            is not self.connection
+        ):
+            self.invalidated = True
+            raise RuntimeError("NATIVE_CONNECTION_CHANGED")
+
+        capabilities = getattr(
+            self.connection,
+            "current_printer_capabilities",
+            None,
+        )
+
+        if getattr(
+            capabilities, "temperature_offsets", None
+        ) is not True:
+            raise RuntimeError("NATIVE_OFFSETS_UNSUPPORTED")
+
+        return self.connection
+
+    def external_offsets_enabled(self):
+
+        self._connection()
+
+        enabled = self.external_reader()
+
+        self._connection()
+
+        if type(enabled) is not bool:
+            raise RuntimeError("EXTERNAL_OFFSET_STATE_UNKNOWN")
+
+        return enabled
+
+    def read_offsets(self):
+
+        from collections.abc import Mapping
+
+        connection = self._connection()
+
+        raw = connection.temperature_offsets
+
+        self._connection()
+
+        if not isinstance(raw, Mapping):
+            raise RuntimeError("NATIVE_OFFSETS_UNAVAILABLE")
+
+        return dict(raw)
+
+    def is_idle(self):
+
+        connection = self._connection()
+
+        operational = connection.is_operational()
+        ready = connection.is_ready()
+        printing = connection.is_printing()
+        paused = connection.is_paused()
+
+        self._connection()
+
+        if any(
+            type(value) is not bool
+            for value in (operational, ready, printing, paused)
+        ):
+            raise RuntimeError("NATIVE_PRINTER_STATE_UNKNOWN")
+
+        if not operational:
+            raise RuntimeError("NATIVE_PRINTER_NOT_OPERATIONAL")
+
+        return ready and not printing and not paused
+
+    def write_offsets(self, values):
+
+        import math
+
+        if (
+            not isinstance(values, dict)
+            or set(values) != {"tool0"}
+            or type(values["tool0"]) not in (int, float)
+            or not math.isfinite(values["tool0"])
+        ):
+            raise ValueError("NATIVE_TOOL0_ONLY")
+
+        if self.external_offsets_enabled() is not False:
+            raise RuntimeError("NATIVE_EXTERNAL_OFFSET_CONFLICT")
+
+        if self.is_idle() is not True:
+            raise RuntimeError("NATIVE_OFFSET_WRITE_REQUIRES_IDLE")
+
+        connection = self._connection()
+
+        # Bind the actual mutation to this connection rather
+        # than looking up a potentially replaced connection.
+        connection.set_temperature_offset(
+            offsets=dict(values),
+            tags={"plugin:materialverwaltung"},
+        )
+
+        self._connection()
+
+        observed = self.read_offsets()
+
+        if observed.get("tool0", 0) != values["tool0"]:
+            raise RuntimeError("NATIVE_OFFSET_WRITE_UNVERIFIED")
+
+        # Keep OctoPrint's published offset state synchronized.
+        self.printer._set_offsets(dict(observed))
+
+        self._connection()

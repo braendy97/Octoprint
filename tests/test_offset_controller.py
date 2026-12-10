@@ -997,3 +997,225 @@ def test_native_tower_baseline_unchanged(native_entry):
 
     assert native.start_print().status == "PENDING"
     assert ctl.check_tower_baseline().status == "BLOCK"
+
+class NativeTestConnection:
+
+    def __init__(self):
+        self.current_printer_capabilities = SimpleNamespace(
+            temperature_offsets=True
+        )
+        self.offsets = {}
+        self.writes = []
+        self.ready = True
+        self.printing = False
+        self.paused = False
+        self.operational = True
+        self.ignore_write = False
+
+    @property
+    def temperature_offsets(self):
+        return dict(self.offsets)
+
+    def is_ready(self):
+        return self.ready
+
+    def is_operational(self):
+        return self.operational
+
+    def is_printing(self):
+        return self.printing
+
+    def is_paused(self):
+        return self.paused
+
+    def set_temperature_offset(self, offsets, tags=None):
+        self.writes.append(dict(offsets))
+
+        if not self.ignore_write:
+            self.offsets.update(offsets)
+
+
+class NativeTestPrinter:
+
+    def __init__(self):
+        self._connection = NativeTestConnection()
+        self.published = None
+
+    def _set_offsets(self, offsets):
+        self.published = dict(offsets)
+
+
+@pytest.fixture
+def native_port_case(tmp_path):
+    printer = NativeTestPrinter()
+    external = {"enabled": False}
+
+    port = controller.NativeOffsetPort(
+        printer, lambda: external["enabled"]
+    )
+
+    return SimpleNamespace(
+        printer=printer,
+        connection=printer._connection,
+        port=port,
+        external=external,
+        path=tmp_path / "native.json",
+    )
+
+
+def test_native_port_full_lifecycle(native_port_case):
+    c = native_port_case
+
+    ctl = controller.Controller(
+        lc, journal, c.path, c.port,
+        native_mode=True,
+    )
+
+    assert ctl.initialize().status == "READY_OFFLINE"
+    assert ctl.prepare(JOB, plan()).state.phase == "ARMED"
+    assert c.connection.offsets == {"tool0": -10}
+    assert c.printer.published == {"tool0": -10}
+
+    assert ctl.check_start(
+        JOB, plan()
+    ).state.phase == "START_PENDING"
+
+    c.connection.ready = False
+    c.connection.printing = True
+
+    assert ctl.event("STARTED", JOB).state.phase == "ACTIVE"
+
+    c.connection.printing = False
+    c.connection.paused = True
+
+    assert ctl.event("PAUSED", JOB).state.phase == "PAUSED"
+    assert ctl.check_resume(JOB).status == "READY_OFFLINE"
+
+    c.connection.paused = False
+    c.connection.printing = True
+
+    assert ctl.event("RESUMED", JOB).state.phase == "ACTIVE"
+
+    assert ctl.event("DONE", JOB).status == "PENDING"
+    assert c.connection.offsets["tool0"] == -10
+
+    c.connection.printing = False
+    c.connection.ready = True
+
+    assert ctl.process_deferred_terminal().state.phase == "IDLE"
+
+    assert c.connection.offsets == {"tool0": 0}
+    assert c.printer.published == {"tool0": 0}
+    assert c.connection.writes == [
+        {"tool0": -10},
+        {"tool0": 0},
+    ]
+
+    assert journal.load(c.path, lc) == lc.State()
+
+
+def test_native_port_explicit_mode_required(native_port_case):
+    c = native_port_case
+
+    with pytest.raises(
+        ValueError, match="SIMULATION_PORT_REQUIRED"
+    ):
+        controller.Controller(lc, journal, c.path, c.port)
+
+
+def test_native_port_wrong_type_rejected(tmp_path):
+    with pytest.raises(
+        ValueError, match="NATIVE_OFFSET_PORT_REQUIRED"
+    ):
+        controller.Controller(
+            lc, journal, tmp_path / "test.json",
+            Port(), native_mode=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"bed": 10},
+        {"tool0": -10, "bed": 0},
+        {"tool0": float("nan")},
+        {"tool0": True},
+    ],
+)
+def test_native_port_only_tool0(native_port_case, values):
+    c = native_port_case
+
+    with pytest.raises(ValueError, match="NATIVE_TOOL0_ONLY"):
+        c.port.write_offsets(values)
+
+    assert c.connection.writes == []
+
+
+def test_native_port_connection_change(native_port_case):
+    c = native_port_case
+
+    c.printer._connection = NativeTestConnection()
+
+    with pytest.raises(
+        RuntimeError, match="NATIVE_CONNECTION_CHANGED"
+    ):
+        c.port.write_offsets({"tool0": -10})
+
+    assert c.connection.writes == []
+    assert c.printer._connection.writes == []
+
+    c.printer._connection = c.connection
+
+    with pytest.raises(
+        RuntimeError, match="NATIVE_PORT_INVALIDATED"
+    ):
+        c.port.read_offsets()
+
+
+@pytest.mark.parametrize("enabled", [True, None])
+def test_native_port_external_writer(native_port_case, enabled):
+    c = native_port_case
+    c.external["enabled"] = enabled
+
+    with pytest.raises(RuntimeError):
+        c.port.write_offsets({"tool0": -10})
+
+    assert c.connection.writes == []
+
+
+def test_native_port_busy_rejected(native_port_case):
+    c = native_port_case
+    c.connection.printing = True
+
+    with pytest.raises(
+        RuntimeError, match="NATIVE_OFFSET_WRITE_REQUIRES_IDLE"
+    ):
+        c.port.write_offsets({"tool0": -10})
+
+    assert c.connection.writes == []
+
+
+def test_native_port_unsupported(native_port_case):
+    c = native_port_case
+
+    c.connection.current_printer_capabilities.temperature_offsets = False
+
+    with pytest.raises(
+        RuntimeError, match="NATIVE_OFFSETS_UNSUPPORTED"
+    ):
+        c.port.read_offsets()
+
+    assert c.connection.writes == []
+
+
+def test_native_port_write_readback_required(native_port_case):
+    c = native_port_case
+    c.connection.ignore_write = True
+
+    with pytest.raises(
+        RuntimeError, match="NATIVE_OFFSET_WRITE_UNVERIFIED"
+    ):
+        c.port.write_offsets({"tool0": -10})
+
+    assert c.printer.published is None
+    assert c.connection.offsets == {}
