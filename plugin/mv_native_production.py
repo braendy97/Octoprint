@@ -1,0 +1,347 @@
+"""Verified repeatable native printer registration."""
+
+import hashlib
+import importlib.metadata
+import importlib.util
+import json
+import logging
+import sys
+from pathlib import Path
+
+import octoprint.plugin
+
+
+LOGGER = logging.getLogger("octoprint.plugins.mv_native_production")
+
+MODULE_NAMES = (
+    "material_core",
+    "spoolmanager_adapter",
+    "print_material_policy",
+    "calibration_contract",
+    "material_preflight",
+    "calibrated_preflight",
+    "print_gcode_inspector",
+    "verified_file_preflight",
+    "offset_lifecycle",
+    "offset_journal",
+    "offset_controller",
+    "native_production",
+)
+
+OFFSET_SETTINGS = (
+    "toolOffsetEnabled",
+    "bedOffsetEnabled",
+    "enclosureOffsetEnabled",
+)
+
+BUNDLE = (
+    Path.home()
+    / ".config/octoprint-materialverwaltung"
+    / "native-production"
+)
+
+FACTORY_PRINTER = None
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_native_sources():
+
+    if importlib.metadata.version("OctoPrint") != "2.0.3":
+        raise RuntimeError("NATIVE_OCTOPRINT_VERSION_CHANGED")
+
+    spec = importlib.util.find_spec("octoprint")
+    root = Path(list(spec.submodule_search_locations)[0])
+
+    expected = {
+        "printer/standard.py":
+            "3311730199fafec48841514c1a80eda27d8aa10c8e1084045db868c74b144443",
+        "plugins/serial_connector/connector.py":
+            "b5f3d1f18570242447885dab5bf67b0edbb53e81be50811f7c4f218453de3f9c",
+        "plugins/serial_connector/serial_comm.py":
+            "35e85787edfd0f61f93a48170926314f207e37f6047b5e55957f0a6a95333e0f",
+        "server/__init__.py":
+            "98f347e9e892cb5b11a1ccfd47e727588ad846656038232d3255ce2579222b7f",
+    }
+
+    for name, value in expected.items():
+        if digest(root / name) != value:
+            raise RuntimeError("NATIVE_SOURCE_CHANGED:" + name)
+
+
+def load_bundle(bundle):
+
+    bundle = Path(bundle)
+
+    manifest_path = bundle / "manifest.json"
+
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise RuntimeError("PRODUCTION_MANIFEST_REQUIRED")
+
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+
+    if manifest.get("mode") != "production":
+        raise RuntimeError(
+            "PRODUCTION_MANIFEST_MODE_INVALID"
+        )
+
+    hashes = manifest.get("helpers") or {}
+
+    if set(hashes) != set(MODULE_NAMES):
+        raise RuntimeError("PRODUCTION_HELPER_SET_INVALID")
+
+    result = {}
+
+    for name in MODULE_NAMES:
+
+        path = bundle / "modules" / (name + ".py")
+
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("PRODUCTION_HELPER_MISSING:" + name)
+
+        if digest(path) != hashes[name]:
+            raise RuntimeError("PRODUCTION_HELPER_HASH_MISMATCH:" + name)
+
+        key = "mv_native_production_" + name
+
+        spec = importlib.util.spec_from_file_location(
+            key, path
+        )
+
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+
+        result[name] = module
+
+    return result
+
+
+def build_printer_type(
+    components,
+    uploads,
+    registry_path,
+    journal_path,
+    modules,
+    base_type,
+    reader_type,
+):
+
+    manager = components["plugin_manager"]
+
+    native = modules["native_production"]
+    verified = modules["verified_file_preflight"]
+    lifecycle = modules["offset_lifecycle"]
+    journal = modules["offset_journal"]
+    controller = modules["offset_controller"]
+
+    def spool_plugin():
+
+        info = manager.get_plugin_info(
+            "SpoolManager",
+            require_enabled=True,
+        )
+
+        implementation = (
+            info.implementation
+            if info is not None
+            else None
+        )
+
+        if implementation is None:
+            raise RuntimeError("SPOOLMANAGER_UNAVAILABLE")
+
+        return implementation
+
+    def external_offsets():
+
+        settings = spool_plugin()._settings
+
+        values = [
+            settings.get_boolean([name])
+            for name in OFFSET_SETTINGS
+        ]
+
+        if any(type(value) is not bool for value in values):
+            raise RuntimeError("OFFSET_SETTINGS_UNKNOWN")
+
+        return any(values)
+
+    def registry_reader():
+
+        path = Path(registry_path)
+
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("ROLL_REGISTRY_UNAVAILABLE")
+
+        return json.loads(
+            path.read_text(encoding="utf-8")
+        )
+
+    def source_factory(printer):
+
+        if external_offsets() is not False:
+            raise RuntimeError("EXTERNAL_OFFSETS_ENABLED")
+
+        return verified.ReadOnlyJobSource(
+            file_manager=components["file_manager"],
+            upload_root=uploads,
+            spool_plugin=spool_plugin(),
+            registry_reader=registry_reader,
+            external_offsets_reader=external_offsets,
+            lifecycle=lifecycle,
+            material_core=modules["material_core"],
+            adapter=modules["spoolmanager_adapter"],
+            policy=modules["print_material_policy"],
+            calibration_contract=modules["calibration_contract"],
+            material_preflight=modules["material_preflight"],
+            calibrated_preflight=modules["calibrated_preflight"],
+            strict_inspector=modules["print_gcode_inspector"],
+            tool_limits=(190, 230),
+            bed_limits=(40, 80),
+        )
+
+    def controller_factory(printer, source):
+
+        port = controller.NativeOffsetPort(
+            printer, external_offsets
+        )
+
+        if port.is_idle() is not True:
+            raise RuntimeError("NATIVE_PRINTER_NOT_IDLE")
+
+        return controller.Controller(
+            lifecycle,
+            journal,
+            Path(journal_path),
+            port,
+            native_mode=True,
+        )
+
+    return native.make_production_printer(
+        base_type,
+        source_factory,
+        controller_factory,
+        verified.NativeDispatchSession,
+        reader_type,
+    )
+
+
+def printer_factory(components):
+
+    global FACTORY_PRINTER
+
+    enabled = BUNDLE / "enabled"
+
+    if not enabled.is_file() or enabled.is_symlink():
+        return None
+
+    for old_bundle in (
+        "native-pilot-D4", "native-pilot-D7"
+    ):
+        if (BUNDLE.parent / old_bundle / "enabled").exists():
+            raise RuntimeError(
+                "PRODUCTION_PILOT_STILL_ENABLED"
+            )
+
+    verify_native_sources()
+
+    modules = load_bundle(BUNDLE)
+
+    from octoprint.settings import settings
+    from octoprint.printer.standard import Printer
+
+    from octoprint.plugins.serial_connector.serial_comm import (
+        PrintingGcodeFileInformation,
+    )
+
+    uploads = Path(
+        settings().getBaseFolder("uploads")
+    )
+
+    registry = (
+        Path.home()
+        / ".octoprint/data/materialverwaltung"
+        / "rollennummern.json"
+    )
+
+    printer_type = build_printer_type(
+        components,
+        uploads,
+        registry,
+        BUNDLE / "offset-journal.json",
+        modules,
+        Printer,
+        PrintingGcodeFileInformation,
+    )
+
+    FACTORY_PRINTER = printer_type(
+        components["file_manager"],
+        components["analysis_queue"],
+        components["printer_profile_manager"],
+    )
+
+    LOGGER.info(
+        "MV_NATIVE_PRODUCTION_FACTORY_CREATED"
+    )
+
+    return FACTORY_PRINTER
+
+
+class ProductionStatusPlugin(
+    octoprint.plugin.BlueprintPlugin
+):
+
+    @octoprint.plugin.BlueprintPlugin.route(
+        "/status", methods=["GET"]
+    )
+    def status(self):
+
+        import flask
+        import octoprint.server
+
+        from octoprint.access.permissions import Permissions
+
+        if not Permissions.CONTROL.can():
+            flask.abort(403)
+
+        printer = octoprint.server.printer
+
+        active = (
+            FACTORY_PRINTER is not None
+            and printer is FACTORY_PRINTER
+            and getattr(
+                printer, "mv_production_mode", False
+            ) is True
+        )
+
+        session = (
+            getattr(printer, "_mv_session", None)
+            if active else None
+        )
+
+        return flask.jsonify({
+            "factory_active": active,
+            "phase": (
+                session.controller.state.phase
+                if session is not None else None
+            ),
+            "fault": (
+                getattr(printer, "_mv_fault", None)
+                if active else None
+            ),
+        })
+
+
+__plugin_name__ = "Materialverwaltung Native Production"
+__plugin_version__ = "0.1.0"
+__plugin_pythoncompat__ = ">=3.9,<4"
+__plugin_implementation__ = ProductionStatusPlugin()
+
+__plugin_hooks__ = {
+    "octoprint.printer.factory": printer_factory,
+}
