@@ -2092,6 +2092,36 @@ class MaterialverwaltungPlugin(
         return row
 
 
+    def _mv_spool_save_date(self, value):
+        from datetime import date, datetime
+
+        if value is None:
+            return None
+
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+
+        if isinstance(value, date):
+            return value.isoformat()
+
+        if not isinstance(value, str):
+            raise ValueError("Ungueltiges Rollendatum.")
+
+        value = value.strip()
+
+        if not value:
+            return None
+
+        try:
+            return datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            ).date().isoformat()
+        except ValueError as exc:
+            raise ValueError(
+                "Ungueltiges Rollendatum."
+            ) from exc
+
+
     def _mv_save_tower_result(self, row, data):
         import json
         import math
@@ -2145,7 +2175,9 @@ class MaterialverwaltungPlugin(
                 payload[field] = json.loads(value)
 
         for field in ("firstUse", "lastUse", "purchasedOn"):
-            payload[field + "KO"] = payload.get(field)
+            payload[field + "KO"] = self._mv_spool_save_date(
+                payload.get(field)
+            )
 
         labels = payload.get("labels") or []
 
@@ -2249,7 +2281,9 @@ class MaterialverwaltungPlugin(
                 payload[field] = json.loads(value)
 
         for field in ("firstUse", "lastUse", "purchasedOn"):
-            payload[field + "KO"] = payload.get(field)
+            payload[field + "KO"] = self._mv_spool_save_date(
+                payload.get(field)
+            )
 
         labels = payload.get("labels") or []
 
@@ -3518,4 +3552,3 @@ __plugin_hooks__ = {
     "octoprint.server.http.bodysize":
         __plugin_implementation__.mv_body_size
 }
-
