@@ -823,3 +823,90 @@ def sealed_execution_snapshot(
 
     finally:
         os.close(target_fd)
+
+@contextmanager
+def guarded_native_reader(
+    path,
+    job,
+    controller,
+    reader_factory,
+    max_bytes,
+):
+    """Offline bridge between offset ownership and native reader.
+
+    Retains the sealed file for the entire reader lifetime.
+    No live printer or production dispatch is supported.
+    """
+
+    if getattr(
+        controller.port, "simulation_only", None
+    ) is not True:
+        raise ValueError("SIMULATION_PORT_REQUIRED")
+
+    lifecycle = controller.lifecycle
+
+    def observe(allowed_phases):
+
+        with controller.lock:
+
+            if (
+                not controller.available()
+                or controller.state.job != job
+                or controller.state.phase not in allowed_phases
+                or controller.deferred_terminal_job is not None
+            ):
+                raise RuntimeError("NATIVE_READER_OWNER_INVALID")
+
+            values = controller.observations()
+
+            if values["spoolmanager_offsets_enabled"] is not False:
+                raise RuntimeError("NATIVE_READER_EXTERNAL_OFFSETS")
+
+            if not lifecycle.offsets_match(
+                values["current_offsets"],
+                controller.state.tool_offset,
+            ):
+                raise RuntimeError("NATIVE_READER_OFFSET_CONFLICT")
+
+            return values
+
+    def start_check():
+
+        values = observe({"START_PENDING"})
+
+        if values["printer_idle"] is not True:
+            raise RuntimeError("NATIVE_READER_PRINTER_NOT_IDLE")
+
+    def read_offsets():
+
+        values = observe({"START_PENDING", "ACTIVE"})
+
+        return dict(values["current_offsets"])
+
+    if not lifecycle.valid_job(job):
+        raise ValueError("INVALID_NATIVE_READER_JOB")
+
+    start_check()
+
+    with sealed_execution_snapshot(
+        path, job.sha256, max_bytes
+    ) as snapshot:
+
+        start_check()
+
+        reader = reader_factory(
+            str(snapshot),
+            offsets_callback=read_offsets,
+            current_tool_callback=lambda: 0,
+            user=None,
+        )
+
+        try:
+            start_check()
+
+            reader.start()
+
+            yield reader
+
+        finally:
+            reader.close()

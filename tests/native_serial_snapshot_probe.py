@@ -215,3 +215,326 @@ print("REAL_NATIVE_READER_TEST=PASS")
 print("MACHINECOM_INSTANTIATED=NO")
 print("SERIAL_PORT_OPENED=NO")
 print("PRINTER_COMMANDS_SENT=NO")
+
+# D2-C1: controller + real native reader integration.
+# Native offset methods are invoked only on an in-memory object.
+
+from types import SimpleNamespace
+
+import offset_lifecycle as lifecycle
+import offset_journal as journal
+import offset_controller as controller_module
+
+from verified_file_preflight import guarded_native_reader
+
+
+class OfflineNativeOffsetPort:
+
+    simulation_only = True
+
+    def __init__(self):
+        self.comm = SimpleNamespace(_tempOffsets={})
+        self.idle = True
+        self.external = False
+        self.writes = []
+
+    def read_offsets(self):
+        return serial_comm.MachineCom.getOffsets(self.comm)
+
+    def write_offsets(self, values):
+        self.writes.append(dict(values))
+
+        serial_comm.MachineCom.setTemperatureOffset(
+            self.comm, dict(values)
+        )
+
+    def is_idle(self):
+        return self.idle
+
+    def external_offsets_enabled(self):
+        return self.external
+
+
+lifecycle_passed = []
+
+def lifecycle_check(condition, name):
+
+    if not condition:
+        raise AssertionError(name)
+
+    lifecycle_passed.append(name)
+
+    print(
+        "NATIVE_LIFECYCLE_CHECK=PASS:" + name,
+        flush=True,
+    )
+
+
+def prepare_case(directory):
+
+    path = pathlib.Path(directory) / "job.gcode"
+
+    raw = (
+        b"M104 S215\n"
+        b"M109 S215\n"
+        b"M140 S60\n"
+        b"M104 S0\n"
+    )
+
+    path.write_bytes(raw)
+
+    job = lifecycle.JobIdentity(
+        "native-lifecycle-test",
+        hashlib.sha256(raw).hexdigest(),
+        123,
+    )
+
+    plan = SimpleNamespace(
+        status="READY_OFFLINE",
+        sha256=job.sha256,
+        spool_id=job.spool_id,
+        tool_offset=-10,
+        bed_offset=0,
+        print_authorized=False,
+    )
+
+    port = OfflineNativeOffsetPort()
+
+    journal_path = pathlib.Path(directory) / "journal.json"
+
+    ctl = controller_module.Controller(
+        lifecycle,
+        journal,
+        journal_path,
+        port,
+    )
+
+    assert ctl.initialize().status == "READY_OFFLINE"
+
+    assert ctl.prepare(
+        job, plan
+    ).state.phase == "ARMED"
+
+    assert ctl.check_start(
+        job, plan
+    ).state.phase == "START_PENDING"
+
+    assert port.read_offsets()["tool0"] == -10
+
+    return path, job, ctl, port, journal_path
+
+
+def run_terminal_case(terminal, deferred=False):
+
+    with tempfile.TemporaryDirectory(
+        prefix="native-lifecycle-"
+    ) as directory:
+
+        path, job, ctl, port, journal_path = (
+            prepare_case(directory)
+        )
+
+        with guarded_native_reader(
+            path,
+            job,
+            ctl,
+            serial_comm.PrintingGcodeFileInformation,
+            1024 * 1024,
+        ) as reader:
+
+            port.idle = False
+
+            assert ctl.event(
+                "STARTED", job
+            ).state.phase == "ACTIVE"
+
+            line, _, _ = reader.getNext()
+
+            assert temp(line, "M104", 205)
+
+            if terminal == "DONE":
+
+                assert ctl.event(
+                    "PAUSED", job
+                ).state.phase == "PAUSED"
+
+                assert port.read_offsets()["tool0"] == -10
+
+                assert ctl.check_resume(
+                    job
+                ).status == "READY_OFFLINE"
+
+                assert ctl.event(
+                    "RESUMED", job
+                ).state.phase == "ACTIVE"
+
+                line, _, _ = reader.getNext()
+
+                assert temp(line, "M109", 205)
+
+                line, _, _ = reader.getNext()
+
+                assert line.strip() == "M140 S60"
+
+                line, _, _ = reader.getNext()
+
+                assert line.strip() == "M104 S0"
+
+            if deferred:
+
+                result = ctl.event(terminal, job)
+
+                assert result.status == "PENDING"
+                assert port.read_offsets()["tool0"] == -10
+
+        port.idle = True
+
+        if deferred:
+            result = ctl.process_deferred_terminal()
+        else:
+            result = ctl.event(terminal, job)
+
+        assert result.state.phase == "IDLE"
+
+        assert port.read_offsets()["tool0"] == 0
+
+        assert journal.load(
+            journal_path, lifecycle
+        ) == lifecycle.State()
+
+        assert ctl.check_tower_baseline().status == "READY_OFFLINE"
+
+        assert port.writes == [
+            {"tool0": -10.0},
+            {"tool0": 0.0},
+        ]
+
+
+run_terminal_case("DONE")
+
+lifecycle_check(
+    True,
+    "START_PAUSE_RESUME_DONE_RESET",
+)
+
+run_terminal_case("CANCELLED")
+
+lifecycle_check(
+    True,
+    "CANCELLED_RESET",
+)
+
+run_terminal_case("FAILED")
+
+lifecycle_check(
+    True,
+    "FAILED_RESET",
+)
+
+run_terminal_case("DONE", deferred=True)
+
+lifecycle_check(
+    True,
+    "RESET_DEFERRED_UNTIL_IDLE",
+)
+
+
+with tempfile.TemporaryDirectory(
+    prefix="native-conflict-"
+) as directory:
+
+    path, job, ctl, port, journal_path = prepare_case(directory)
+
+    rejected = False
+
+    with guarded_native_reader(
+        path,
+        job,
+        ctl,
+        serial_comm.PrintingGcodeFileInformation,
+        1024 * 1024,
+    ) as reader:
+
+        port.idle = False
+
+        assert ctl.event(
+            "STARTED", job
+        ).state.phase == "ACTIVE"
+
+        # Emulate an external writer, in memory only.
+        serial_comm.MachineCom.setTemperatureOffset(
+            port.comm, {"tool0": 7}
+        )
+
+        try:
+            reader.getNext()
+
+        except RuntimeError as exc:
+
+            rejected = (
+                str(exc) == "NATIVE_READER_OFFSET_CONFLICT"
+            )
+
+        assert rejected
+
+        result = ctl.event("OFFSET_CONFLICT", job)
+
+        assert result.state.phase == "RECOVERY"
+
+    port.idle = True
+
+    ctl.event("FAILED", job)
+
+    lifecycle_check(
+        port.read_offsets()["tool0"] == 7
+        and len(port.writes) == 1
+        and ctl.state.phase == "RECOVERY",
+        "FOREIGN_OFFSET_NOT_OVERWRITTEN",
+    )
+
+
+with tempfile.TemporaryDirectory(
+    prefix="native-rejected-"
+) as directory:
+
+    path, job, ctl, port, journal_path = prepare_case(directory)
+
+    path.write_bytes(b"M104 S250\n")
+
+    rejected = False
+
+    try:
+
+        with guarded_native_reader(
+            path,
+            job,
+            ctl,
+            serial_comm.PrintingGcodeFileInformation,
+            1024 * 1024,
+        ):
+            raise AssertionError("UNVERIFIED_READER_OPENED")
+
+    except ValueError as exc:
+
+        rejected = (
+            str(exc) == "SNAPSHOT_DIGEST_MISMATCH"
+        )
+
+    assert rejected
+
+    result = ctl.event("START_REJECTED", job)
+
+    lifecycle_check(
+        result.state.phase == "IDLE"
+        and port.read_offsets()["tool0"] == 0,
+        "REJECTED_START_RESET",
+    )
+
+if len(lifecycle_passed) != 6:
+    raise RuntimeError("INCOMPLETE_LIFECYCLE_TESTS")
+
+print("NATIVE_LIFECYCLE_CHECKS_PASSED=6")
+print("NATIVE_LIFECYCLE_ACCEPTANCE=PASS")
+print("MACHINECOM_INSTANTIATED=NO")
+print("SERIAL_PORT_OPENED=NO")
+print("PRINTER_COMMANDS_SENT=NO")
