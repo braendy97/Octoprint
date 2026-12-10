@@ -910,3 +910,434 @@ def guarded_native_reader(
 
         finally:
             reader.close()
+
+class NativeDispatchSession:
+    """Single-use native execution candidate.
+
+    The caller must exclusively gate native job dispatch and
+    supply trusted, session-specific native events.
+
+    This module does not register a printer factory or hooks.
+    """
+
+    def __init__(
+        self, printer, controller, source, reader_type
+    ):
+        from contextlib import ExitStack
+
+        if controller.native_mode is not True:
+            raise ValueError("NATIVE_CONTROLLER_REQUIRED")
+
+        if controller.port.printer is not printer:
+            raise ValueError("NATIVE_PRINTER_MISMATCH")
+
+        self.printer = printer
+        self.controller = controller
+        self.source = source
+        self.reader_type = reader_type
+
+        self.connection = controller.port._connection()
+        self.comm = getattr(self.connection, "_comm", None)
+
+        if self.comm is None:
+            raise ValueError("NATIVE_COMM_REQUIRED")
+
+        self.resources = ExitStack()
+        self.job = None
+        self.original_reader = None
+        self.reader = None
+        self.runtime_token = None
+        self.attempted = False
+        self.dispatched = False
+        self.released = False
+        self.resume_pending = False
+
+    def _bound_connection(self):
+
+        connection = self.controller.port._connection()
+
+        if (
+            connection is not self.connection
+            or getattr(connection, "_comm", None)
+            is not self.comm
+        ):
+            raise RuntimeError("NATIVE_COMM_CHANGED")
+
+    def _offsets(self):
+
+        # No controller lock acquisition from the native
+        # reader's file-handle mutex.
+        ctl = self.controller
+
+        self._bound_connection()
+
+        state = ctl.state
+
+        if (
+            state.job != self.job
+            or state.phase not in {
+                "START_PENDING", "ACTIVE", "PAUSED"
+            }
+            or ctl.deferred_terminal_job is not None
+            or ctl.port.external_offsets_enabled() is not False
+        ):
+            raise RuntimeError("NATIVE_EXECUTION_OWNER_INVALID")
+
+        values = ctl.journal.normalize_native_offsets(
+            ctl.port.read_offsets(),
+            ctl.lifecycle,
+        )
+
+        if not ctl.lifecycle.offsets_match(
+            values, state.tool_offset
+        ):
+            raise RuntimeError("NATIVE_EXECUTION_OFFSET_CONFLICT")
+
+        return values
+
+    def _current_tool(self):
+
+        tool = self.comm.getCurrentTool()
+
+        if type(tool) is not int or tool != 0:
+            raise RuntimeError("UNEXPECTED_NATIVE_TOOL")
+
+        return tool
+
+    def _selected(self):
+        return getattr(self.printer, "_selected_job", None)
+
+    def _release_idle(self):
+
+        self._bound_connection()
+
+        if self.controller.port.is_idle() is not True:
+            raise RuntimeError("EXECUTION_RELEASE_REQUIRES_IDLE")
+
+        if self.reader is not None:
+
+            self.reader.close()
+
+            if self.comm._currentFile is self.reader:
+                self.comm._currentFile = self.original_reader
+
+        self.resources.close()
+        self.released = True
+
+    def _reject_before_dispatch(self, reason):
+
+        ctl = self.controller
+
+        try:
+            self._release_idle()
+
+            if (
+                ctl.state.job == self.job
+                and self.job is not None
+                and ctl.state.phase in {
+                    "ARMED", "START_PENDING"
+                }
+            ):
+                ctl.event("START_REJECTED", self.job)
+
+            if ctl.state.phase == "RECOVERY":
+                return ctl.result("REVIEW", reason)
+
+            return ctl.result("BLOCK", reason)
+
+        except Exception:
+            return ctl.recovery("PRE_DISPATCH_CLEANUP_FAILED")
+
+    def start(self, dispatch):
+
+        ctl = self.controller
+
+        with ctl.lock:
+
+            if (
+                self.attempted
+                or not ctl.available()
+                or ctl.state.phase != "IDLE"
+            ):
+                return ctl.result(
+                    "BLOCK", "NATIVE_EXECUTION_ALREADY_OWNED"
+                )
+
+            self.attempted = True
+
+            try:
+                self._bound_connection()
+
+                if ctl.port.is_idle() is not True:
+                    return ctl.result("BLOCK", "PRINTER_NOT_IDLE")
+
+                selected = self._selected()
+                self.job = self.source.identity_of(selected)
+
+                _, path = self.source.file_path(selected)
+
+                original = self.comm._currentFile
+
+                if (
+                    type(original) is not self.reader_type
+                    or Path(original.getFilename()).resolve()
+                    != Path(path).resolve()
+                ):
+                    return self._reject_before_dispatch(
+                        "NATIVE_SELECTED_FILE_MISMATCH"
+                    )
+
+                self.original_reader = original
+
+                snapshot = self.resources.enter_context(
+                    sealed_execution_snapshot(
+                        path,
+                        self.job.sha256,
+                        self.source.material_core.MAX_BYTES,
+                    )
+                )
+
+                initial = self.source.read_plan(
+                    selected,
+                    self.job,
+                    ctl.observations()["current_offsets"],
+                )
+
+                if self.source.identity_of(
+                    self._selected()
+                ) != self.job:
+                    return self._reject_before_dispatch(
+                        "IDENTITY_CHANGED_BEFORE_APPLY"
+                    )
+
+                armed = ctl.prepare(self.job, initial)
+
+                if (
+                    armed.status != "READY_OFFLINE"
+                    or armed.state.phase != "ARMED"
+                ):
+                    self._release_idle()
+                    return armed
+
+                fresh = self.source.read_plan(
+                    self._selected(),
+                    self.job,
+                    ctl.owned_offset_baseline(self.job),
+                )
+
+                checked = ctl.check_start(self.job, fresh)
+
+                if (
+                    checked.status != "READY_OFFLINE"
+                    or checked.state.phase != "START_PENDING"
+                ):
+                    self._release_idle()
+                    return checked
+
+                self.runtime_token = self.source.capture_runtime(
+                    self._selected(), self.job
+                )
+
+                source_name = original.getFilename()
+
+                base_reader = self.reader_type
+
+                class BoundReader(base_reader):
+
+                    def __init__(inner, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        inner._mv_started_once = False
+
+                    def getFilename(inner):
+                        return source_name
+
+                    def start(inner):
+
+                        if inner._mv_started_once:
+                            raise RuntimeError(
+                                "SEALED_READER_RESTART_REJECTED"
+                            )
+
+                        inner._mv_started_once = True
+                        return super().start()
+
+                self.reader = BoundReader(
+                    str(snapshot),
+                    offsets_callback=self._offsets,
+                    current_tool_callback=self._current_tool,
+                    user=original.getUser(),
+                )
+
+                self._bound_connection()
+
+                if (
+                    self.comm._currentFile is not original
+                    or ctl.port.is_idle() is not True
+                    or self.source.identity_of(
+                        self._selected()
+                    ) != self.job
+                    or self.source.verify_runtime(
+                        self._selected(),
+                        self.job,
+                        self.runtime_token,
+                    ) is not True
+                ):
+                    return self._reject_before_dispatch(
+                        "NATIVE_DISPATCH_BINDING_CHANGED"
+                    )
+
+                self._offsets()
+
+                self.comm._currentFile = self.reader
+
+                self.dispatched = True
+
+            except Exception:
+                return self._reject_before_dispatch(
+                    "NATIVE_PRE_DISPATCH_EXCEPTION"
+                )
+
+        # Native start may synchronously emit callbacks.
+        # Do not retain the controller lock across dispatch.
+        try:
+            dispatch()
+
+        except Exception:
+            with ctl.lock:
+                return ctl.recovery(
+                    "NATIVE_DISPATCH_OUTCOME_UNCERTAIN"
+                )
+
+        return ctl.result(
+            "PENDING", "NATIVE_DISPATCH_RETURNED"
+        )
+
+    def resume(self, dispatch):
+
+        ctl = self.controller
+
+        with ctl.lock:
+
+            if (
+                not self.dispatched
+                or self.released
+                or self.resume_pending
+                or ctl.state.phase != "PAUSED"
+            ):
+                return ctl.result(
+                    "BLOCK", "NATIVE_RESUME_UNAVAILABLE"
+                )
+
+            try:
+                self._bound_connection()
+
+                if (
+                    self.comm._currentFile is not self.reader
+                    or self.source.verify_runtime(
+                        self._selected(),
+                        self.job,
+                        self.runtime_token,
+                    ) is not True
+                ):
+                    return ctl.recovery(
+                        "NATIVE_RESUME_IDENTITY_CHANGED"
+                    )
+
+                result = ctl.check_resume(self.job)
+
+                if result.status != "READY_OFFLINE":
+                    return result
+
+                self._offsets()
+
+                self.resume_pending = True
+
+            except Exception:
+                return ctl.recovery(
+                    "NATIVE_RESUME_CHECK_FAILED"
+                )
+
+        try:
+            dispatch()
+
+        except Exception:
+            with ctl.lock:
+                return ctl.recovery(
+                    "NATIVE_RESUME_OUTCOME_UNCERTAIN"
+                )
+
+        return ctl.result(
+            "PENDING", "NATIVE_RESUME_RETURNED"
+        )
+
+    def event(self, name, job):
+
+        ctl = self.controller
+
+        with ctl.lock:
+
+            if (
+                not self.dispatched
+                or self.released
+                or job != self.job
+                or ctl.state.job != self.job
+            ):
+                return ctl.result(
+                    "BLOCK", "NATIVE_SESSION_EVENT_MISMATCH"
+                )
+
+            try:
+                self._bound_connection()
+
+                if name in ctl.lifecycle.TERMINAL_EVENTS:
+
+                    if ctl.port.is_idle() is True:
+                        self._release_idle()
+
+                    return ctl.event(name, job)
+
+                result = ctl.event(name, job)
+
+                if name == "RESUMED":
+                    self.resume_pending = False
+
+                return result
+
+            except Exception:
+                return ctl.recovery(
+                    "NATIVE_SESSION_EVENT_FAILED"
+                )
+
+    def poll_idle(self):
+
+        ctl = self.controller
+
+        with ctl.lock:
+
+            if ctl.deferred_terminal_job != self.job:
+                return ctl.result(
+                    "NOOP", "NO_NATIVE_TERMINAL_CLEANUP"
+                )
+
+            if self.job is None:
+                return ctl.result(
+                    "NOOP", "NO_NATIVE_EXECUTION"
+                )
+
+            try:
+                self._bound_connection()
+
+                if ctl.port.is_idle() is not True:
+                    return ctl.result(
+                        "PENDING", "WAITING_FOR_PRINTER_IDLE"
+                    )
+
+                if not self.released:
+                    self._release_idle()
+
+                return ctl.process_deferred_terminal()
+
+            except Exception:
+                return ctl.recovery(
+                    "NATIVE_TERMINAL_CLEANUP_FAILED"
+                )

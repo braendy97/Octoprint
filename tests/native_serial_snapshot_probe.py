@@ -538,3 +538,392 @@ print("NATIVE_LIFECYCLE_ACCEPTANCE=PASS")
 print("MACHINECOM_INSTANTIATED=NO")
 print("SERIAL_PORT_OPENED=NO")
 print("PRINTER_COMMANDS_SENT=NO")
+
+# D2-C3: invoke the installed native start implementation
+# on an isolated communication double. Never open serial.
+
+from threading import RLock
+
+from verified_file_preflight import NativeDispatchSession
+
+
+class DispatchCommDouble:
+
+    STATE_STARTING = "STARTING"
+    STATE_PRINTING = "PRINTING"
+
+    def __init__(self):
+        import logging
+
+        self._logger = logging.getLogger("offline-dispatch")
+        self._tempOffsets = {}
+        self._currentFile = None
+        self._jobLock = RLock()
+        self._heating = False
+        self.state = "IDLE"
+        self.queue = []
+        self.errors = []
+        self.started = 0
+
+        self._callback = SimpleNamespace(
+            on_comm_print_job_started=self.on_started
+        )
+
+        self.session = None
+
+    def isOperational(self):
+        return True
+
+    def isPrinting(self):
+        return self.state == "PRINTING"
+
+    def isSdFileSelected(self):
+        return False
+
+    def getCurrentTool(self):
+        return 0
+
+    def getOffsets(self):
+        return serial_comm.MachineCom.getOffsets(self)
+
+    def resetLineNumbers(self, *args, **kwargs):
+        pass
+
+    def _changeState(self, state):
+        self.state = state
+
+    def sendCommand(self, command, *args, **kwargs):
+        self.queue.append(command)
+
+    def _continue_sending(self):
+        # No real transport.
+        pass
+
+    def _trigger_error(self, *args, **kwargs):
+        self.errors.append((args, kwargs))
+
+    def on_started(self, user=None):
+        self.started += 1
+
+        result = self.session.event(
+            "STARTED", self.session.job
+        )
+
+        assert result.state.phase == "ACTIVE"
+
+
+class DispatchConnectionDouble:
+
+    def __init__(self):
+        self._comm = DispatchCommDouble()
+
+        self.current_printer_capabilities = SimpleNamespace(
+            temperature_offsets=True
+        )
+
+    @property
+    def temperature_offsets(self):
+        return self._comm.getOffsets()
+
+    def set_temperature_offset(self, offsets, tags=None):
+        serial_comm.MachineCom.setTemperatureOffset(
+            self._comm, offsets
+        )
+
+    def is_operational(self):
+        return True
+
+    def is_ready(self):
+        return self._comm.state == "IDLE"
+
+    def is_printing(self):
+        return self._comm.state in {
+            "STARTING", "PRINTING"
+        }
+
+    def is_paused(self):
+        return self._comm.state == "PAUSED"
+
+
+class DispatchPrinterDouble:
+
+    def __init__(self):
+        self._connection = DispatchConnectionDouble()
+        self._selected_job = None
+        self.published = {}
+
+    def _set_offsets(self, values):
+        self.published = dict(values)
+
+
+class DispatchSourceDouble:
+
+    material_core = SimpleNamespace(MAX_BYTES=1024 * 1024)
+
+    def __init__(self, path):
+        self.path = path
+        self.blocked = False
+
+    def file_path(self, job):
+        return job.path, self.path
+
+    def identity_of(self, job):
+        if job is None:
+            raise ValueError("NO_JOB")
+
+        return lifecycle.JobIdentity(
+            job.path,
+            hashlib.sha256(
+                self.path.read_bytes()
+            ).hexdigest(),
+            123,
+        )
+
+    def read_plan(self, job, expected, offsets):
+        return SimpleNamespace(
+            status="BLOCK" if self.blocked else "READY_OFFLINE",
+            sha256=expected.sha256,
+            spool_id=expected.spool_id,
+            tool_offset=-10,
+            bed_offset=0,
+            print_authorized=False,
+        )
+
+    def capture_runtime(self, job, expected):
+        assert self.identity_of(job) == expected
+        return expected.sha256
+
+    def verify_runtime(self, job, expected, token):
+        return (
+            self.identity_of(job) == expected
+            and expected.sha256 == token
+        )
+
+
+def dispatch_case(directory):
+
+    path = pathlib.Path(directory) / "dispatch.gcode"
+
+    path.write_bytes(
+        b"M104 S215\n"
+        b"M109 S215\n"
+        b"M140 S60\n"
+        b"M104 S0\n"
+    )
+
+    printer = DispatchPrinterDouble()
+    connection = printer._connection
+    comm = connection._comm
+
+    printer._selected_job = SimpleNamespace(
+        storage="local",
+        path="dispatch.gcode",
+    )
+
+    original = serial_comm.PrintingGcodeFileInformation(
+        str(path),
+        offsets_callback=comm.getOffsets,
+        current_tool_callback=comm.getCurrentTool,
+        user="offline-test",
+    )
+
+    comm._currentFile = original
+
+    port = controller_module.NativeOffsetPort(
+        printer, lambda: False
+    )
+
+    ctl = controller_module.Controller(
+        lifecycle,
+        journal,
+        pathlib.Path(directory) / "dispatch-journal.json",
+        port,
+        native_mode=True,
+    )
+
+    assert ctl.initialize().status == "READY_OFFLINE"
+
+    source = DispatchSourceDouble(path)
+
+    session = NativeDispatchSession(
+        printer,
+        ctl,
+        source,
+        serial_comm.PrintingGcodeFileInformation,
+    )
+
+    comm.session = session
+
+    def dispatch():
+        serial_comm.MachineCom.startPrint(
+            comm, user="offline-test"
+        )
+
+    return SimpleNamespace(
+        path=path,
+        printer=printer,
+        comm=comm,
+        ctl=ctl,
+        session=session,
+        source=source,
+        original=original,
+        dispatch=dispatch,
+    )
+
+
+dispatch_passed = []
+
+def dispatch_check(name):
+    dispatch_passed.append(name)
+    print("NATIVE_DISPATCH_CHECK=PASS:" + name, flush=True)
+
+
+with tempfile.TemporaryDirectory(
+    prefix="native-dispatch-"
+) as directory:
+
+    c = dispatch_case(directory)
+
+    result = c.session.start(c.dispatch)
+
+    assert result.status == "PENDING"
+    assert c.ctl.state.phase == "ACTIVE"
+    assert c.comm.started == 1
+    assert not c.comm.errors
+    assert c.comm._currentFile is c.session.reader
+
+    assert (
+        c.session.reader.getFilename()
+        == str(c.path)
+    )
+
+    assert c.session.reader.getUser() == "offline-test"
+
+    snapshot = pathlib.Path(c.session.reader._filename)
+
+    assert snapshot.is_file()
+
+    dispatch_check("ACTUAL_NATIVE_START_FUNCTION")
+
+    result = c.session.start(c.dispatch)
+
+    assert result.status == "BLOCK"
+    assert c.comm.started == 1
+
+    dispatch_check("DUPLICATE_NATIVE_START_BLOCKED")
+
+    line, _, _ = c.comm._currentFile.getNext()
+
+    assert temp(line, "M104", 205)
+
+    c.comm.state = "PAUSED"
+
+    assert c.session.event(
+        "PAUSED", c.session.job
+    ).state.phase == "PAUSED"
+
+    resume_calls = []
+
+    def resume():
+        resume_calls.append(True)
+
+    assert c.session.resume(resume).status == "PENDING"
+
+    assert c.session.resume(resume).status == "BLOCK"
+    assert resume_calls == [True]
+
+    c.comm.state = "PRINTING"
+
+    assert c.session.event(
+        "RESUMED", c.session.job
+    ).state.phase == "ACTIVE"
+
+    dispatch_check("RESUME_OWNERSHIP_AND_DUPLICATE_GUARD")
+
+    # The original upload can change without altering
+    # the exact bytes that are already being executed.
+    c.path.write_bytes(b"M104 S250\n")
+
+    line, _, _ = c.comm._currentFile.getNext()
+    assert temp(line, "M109", 205)
+
+    line, _, _ = c.comm._currentFile.getNext()
+    assert line.strip() == "M140 S60"
+
+    line, _, _ = c.comm._currentFile.getNext()
+    assert line.strip() == "M104 S0"
+
+    dispatch_check("SEALED_NATIVE_EXECUTION_BYTES")
+
+    result = c.session.event("DONE", c.session.job)
+
+    assert result.status == "PENDING"
+    assert c.comm.getOffsets()["tool0"] == -10
+
+    c.comm.state = "IDLE"
+
+    result = c.session.poll_idle()
+
+    assert result.state.phase == "IDLE"
+    assert c.session.released is True
+    assert c.comm.getOffsets()["tool0"] == 0
+    assert c.comm._currentFile is c.original
+    assert not snapshot.exists()
+
+    dispatch_check("TERMINAL_RESET_AND_DESCRIPTOR_RELEASE")
+
+
+with tempfile.TemporaryDirectory(
+    prefix="native-dispatch-blocked-"
+) as directory:
+
+    c = dispatch_case(directory)
+    c.source.blocked = True
+
+    result = c.session.start(c.dispatch)
+
+    assert result.status == "BLOCK"
+    assert c.comm.started == 0
+    assert c.comm._currentFile is c.original
+    assert c.ctl.state.phase == "IDLE"
+    assert c.comm.getOffsets() == {}
+    assert c.session.released is True
+
+    dispatch_check("BLOCKED_PREFLIGHT_NO_NATIVE_START")
+
+
+with tempfile.TemporaryDirectory(
+    prefix="native-dispatch-mismatch-"
+) as directory:
+
+    c = dispatch_case(directory)
+
+    c.comm._currentFile = (
+        serial_comm.PrintingGcodeFileInformation(
+            str(c.path),
+            user="offline-test",
+        )
+    )
+
+    c.comm._currentFile._filename = str(
+        pathlib.Path(directory) / "different.gcode"
+    )
+
+    result = c.session.start(c.dispatch)
+
+    assert result.status == "BLOCK"
+    assert c.comm.started == 0
+    assert c.comm.getOffsets() == {}
+
+    dispatch_check("NATIVE_FILE_SELECTION_MISMATCH")
+
+
+if len(dispatch_passed) != 7:
+    raise RuntimeError("INCOMPLETE_NATIVE_DISPATCH_TESTS")
+
+print("NATIVE_DISPATCH_CHECKS_PASSED=7")
+print("NATIVE_DISPATCH_ACCEPTANCE=PASS")
+print("REAL_MACHINECOM_START_METHOD_USED=YES")
+print("REAL_MACHINECOM_INSTANCE_CREATED=NO")
+print("SERIAL_PORT_OPENED=NO")
+print("PRINTER_COMMANDS_SENT=NO")
