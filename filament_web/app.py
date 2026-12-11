@@ -728,7 +728,10 @@ def create_app(
                             "max_print_speed_mm_s":
                                 number(form, "speed"),
                         },
-                        confirmed_by="local-web-user",
+                        confirmed_by=request.environ.get(
+                            "filament.confirmed_by",
+                            "local-web-user",
+                        ),
                         confirmed=(
                             form.get("confirmed") == "yes"
                         ),
