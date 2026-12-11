@@ -176,3 +176,26 @@ bestehenden Version-1-Datenbank wird automatisch getestet.
 
 Die aktuelle Rollenverwaltung befindet sich in spools.py.
 Weitere fachliche Einzelheiten sind in SPOOLS.md beschrieben.
+
+
+## FM02-D2: Schema-Version 3
+
+003_qr_labels.sql ergänzt die Tabelle qr_labels.
+
+Damit können permanente Rollennummern vor der physischen
+Rollenerfassung erzeugt werden.
+
+Die Rollennummer ist zugleich der QR-Inhalt.
+
+Eine Nummer ist frei, solange keine physische Rolle dieselbe
+roll_serial besitzt. Die Rollenzuordnung bleibt eindeutig
+und permanent.
+
+Der Nummernzähler wird sowohl bei neuer direkter Rollenerfassung
+als auch bei vorab erzeugten Etiketten erhöht.
+
+Eine bereits reservierte freie Nummer kann auch dann zugeordnet
+werden, wenn inzwischen höhere Nummern vergeben wurden.
+
+Die Schema-Migrationen 001 und 002 bleiben unverändert.
+Das aktuelle Schema umfasst 20 Tabellen und zwei Views.

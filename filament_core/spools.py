@@ -237,6 +237,7 @@ class SpoolRegistry:
         self,
         product_id: int,
         *,
+        roll_number: str | None = None,
         batch_code: str | None = None,
         nominal_net_weight_g: str | int | Decimal | None = None,
         gross_weight_g: str | int | Decimal | None = None,
@@ -304,10 +305,39 @@ class SpoolRegistry:
                 """
             ).fetchone()[0]
 
-            if previous >= SQLITE_INT_MAX:
-                raise SpoolError("Roll number sequence exhausted")
+            if roll_number is None:
+                if previous >= SQLITE_INT_MAX:
+                    raise SpoolError(
+                        "Roll number sequence exhausted"
+                    )
 
-            serial = previous + 1
+                serial = previous + 1
+
+            else:
+                serial = RollNumber.parse(roll_number).serial
+
+                label = self.connection.execute(
+                    """
+                    SELECT
+                        l.roll_serial,
+                        s.id AS spool_id
+                    FROM qr_labels AS l
+                    LEFT JOIN spools AS s
+                      ON s.roll_serial = l.roll_serial
+                    WHERE l.roll_serial = ?
+                    """,
+                    (serial,),
+                ).fetchone()
+
+                if label is None:
+                    raise SpoolError(
+                        "Unknown QR label number"
+                    )
+
+                if label["spool_id"] is not None:
+                    raise SpoolError(
+                        "QR label already belongs to a spool"
+                    )
 
             result = self.connection.execute(
                 """

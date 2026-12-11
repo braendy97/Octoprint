@@ -13,9 +13,15 @@ gespeichert werden.
 Erfolgreich vergebene Nummern werden nicht wiederverwendet.
 Archivierte Rollen werden nicht gelöscht.
 
-Die Zuordnung bereits vorab gedruckter QR-Etiketten wird in
-FM02-D2 ergänzt. Die derzeitige direkte Nummernvergabe ist
-noch keine vollständige QR-Etikettenverwaltung.
+Seit FM02-D2 können vorab erzeugte freie QR-Etiketten einer
+neuen physischen Rolle zugeordnet werden.
+
+Die Nummer kann vor der Rollenerfassung bereits dauerhaft
+reserviert sein. Ohne vorhandenes Etikett erfolgt weiterhin
+eine direkte Nummernvergabe innerhalb der Registrierung.
+
+Ein Nachdruck verändert weder die Rollennummer noch die
+bestehende Zuordnung. Einzelheiten stehen in LABELS.md.
 
 ## Material und Charge
 
@@ -107,3 +113,11 @@ Bestandskorrekturen folgen im Bestandsmodul FM02-E.
 
 Schema-Version 2 verwendet die bestehende Migrationsengine.
 Die veröffentlichte Migration 001 wird nicht geändert.
+
+
+## FM02-D2
+
+Schema-Version 3 ergänzt den permanenten QR-Etikettenvorrat.
+
+SpoolRegistry.register akzeptiert eine optionale vorhandene
+Rollennummer. Die Zuordnung ist nur bei freien Etiketten möglich.

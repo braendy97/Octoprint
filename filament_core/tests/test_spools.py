@@ -29,7 +29,7 @@ class SpoolTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(self.path),
-            2,
+            3,
         )
 
         context = database.open_database(self.path)
@@ -540,7 +540,7 @@ class SpoolTests(unittest.TestCase):
 
         migrations = database._load_migrations()
 
-        self.assertEqual(len(migrations), 2)
+        self.assertEqual(len(migrations), 3)
 
         with patch.object(
             database,
@@ -589,12 +589,12 @@ class SpoolTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(path),
-            2,
+            3,
         )
 
         self.assertEqual(
             database.initialize_database(path),
-            2,
+            3,
         )
 
         with database.open_database(path) as upgraded:
@@ -625,7 +625,7 @@ class SpoolTests(unittest.TestCase):
                 """
             ).fetchall()
 
-            self.assertEqual(len(applied), 2)
+            self.assertEqual(len(applied), 3)
 
             self.assertEqual(
                 applied[0]["checksum"],
