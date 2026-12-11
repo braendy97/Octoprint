@@ -121,3 +121,14 @@ Schema-Version 3 ergänzt den permanenten QR-Etikettenvorrat.
 
 SpoolRegistry.register akzeptiert eine optionale vorhandene
 Rollennummer. Die Zuordnung ist nur bei freien Etiketten möglich.
+
+
+## FM02-D3-B
+
+Chargen- und rollenspezifische Materialeigenschaften
+werden in scoped_properties getrennt gespeichert.
+
+Die gemeinsame Abfrage ist ueber ScopedProperties moeglich.
+
+Eine automatische Parameterpriorisierung wird dadurch
+noch nicht festgelegt. Siehe SCOPED_PROPERTIES.md.

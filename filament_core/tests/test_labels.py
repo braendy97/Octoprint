@@ -30,7 +30,7 @@ class LabelTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(self.path),
-            3,
+            4,
         )
 
         context = database.open_database(self.path)
@@ -405,7 +405,7 @@ class LabelTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(path),
-            3,
+            4,
         )
 
         with database.open_database(path) as upgraded:

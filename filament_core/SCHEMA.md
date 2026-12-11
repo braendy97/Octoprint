@@ -199,3 +199,20 @@ werden, wenn inzwischen höhere Nummern vergeben wurden.
 
 Die Schema-Migrationen 001 und 002 bleiben unverändert.
 Das aktuelle Schema umfasst 20 Tabellen und zwei Views.
+
+
+## FM02-D3-B: Schema-Version 4
+
+004_scoped_properties.sql ergaenzt die Tabelle
+scoped_properties fuer chargen- und rollenspezifische
+Materialeigenschaften mit Quellenangaben.
+
+Genau ein Bezug zu Charge oder Rolle ist erforderlich.
+
+Die bisherigen Produktdaten bleiben unveraendert.
+
+Das Schema umfasst 21 Tabellen und zwei Views.
+Die Migrationen 001 bis 003 bleiben unveraendert.
+
+Die automatische Auswahl konkurrierender Parameter
+wird in dieser Migration nicht festgelegt.
