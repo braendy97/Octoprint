@@ -1,0 +1,4 @@
+Flask>=3.1,<4
+Pillow>=11,<14
+qrcode>=8,<9
+requests>=2.32.4,<3
