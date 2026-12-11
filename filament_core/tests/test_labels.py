@@ -30,7 +30,7 @@ class LabelTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(self.path),
-            4,
+            5,
         )
 
         context = database.open_database(self.path)
@@ -290,7 +290,7 @@ class LabelTests(unittest.TestCase):
             0,
         )
 
-    def test_empty_roll_archives_label(self):
+    def test_empty_roll_label_requires_manual_archive(self):
         self.labels.reserve(1)
 
         spool = self.spools.register(
@@ -299,14 +299,29 @@ class LabelTests(unittest.TestCase):
             initial_remaining_g=0,
         )
 
-        self.assertEqual(spool["status"], "archived")
+        self.assertEqual(spool["status"], "active")
+
+        self.assertEqual(
+            self.labels.get_label("F0001")["status"],
+            "active",
+        )
+
+        self.assertEqual(
+            self.labels.list_free_labels(),
+            [],
+        )
+
+        self.spools.archive(spool["id"])
 
         self.assertEqual(
             self.labels.get_label("F0001")["status"],
             "archived",
         )
 
-        self.assertEqual(self.labels.list_free_labels(), [])
+        self.assertEqual(
+            self.labels.list_free_labels(),
+            [],
+        )
 
     def test_status_filters(self):
         self.labels.reserve(3)
@@ -405,7 +420,7 @@ class LabelTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(path),
-            4,
+            5,
         )
 
         with database.open_database(path) as upgraded:

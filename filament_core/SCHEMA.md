@@ -48,25 +48,24 @@ und Bestandskorrekturen. Die Buchungen sind unveränderlich.
 `spool_balances` berechnet den aktuellen Bestand.
 Ohne Eröffnungsbestand bleibt der Bestand NULL.
 
-Seit FM02-D1 enthält `selectable_spools` aktive Rollen mit
-positivem oder unbekanntem Restbestand.
+Seit Migration 005 enthält `selectable_spools` alle aktiven Rollen.
 
 Ein unbekannter Bestand bleibt NULL und darf die manuelle
 Rollenauswahl, ASN-Profilauswahl oder Slotzuordnung nicht verhindern.
-Ein bekannter Nullbestand bleibt von der aktiven Auswahl ausgeschlossen.
+Auch ein bekannter Nullbestand verhindert die aktive Auswahl nicht.
 
 Gesamtgewicht, Taragewicht und Nenngewicht sind optional.
 Das gemessene Nettogewicht ist nur bei bekanntem Gesamtgewicht
 und bekannter Tara berechenbar. Eine neue Wägung ändert den
 gebuchten Bestand nicht automatisch.
 
-Bei Erreichen von exakt null wird die Rolle automatisch archiviert.
+Eine Rolle wird ausschließlich manuell archiviert.
+Ein rechnerischer Nullbestand löst keine Archivierung aus.
 Die bestehende physische Slotzuordnung bleibt erhalten,
 bis sie ausdrücklich beendet wird.
 
-Die spätere Bedienlogik muss einen bewussten Korrektur- und
-Reaktivierungsvorgang für irrtümlich archivierte Rollen anbieten.
-Eine automatische Wiederaktivierung ist nicht vorgesehen.
+Archivierte Rollen können nicht reaktiviert werden.
+Historisch bereits archivierte Rollen bleiben archiviert.
 
 ## Permanente Rollennummern
 
@@ -159,7 +158,7 @@ FM02-B definiert das Schema und grundlegende Datenbankinvarianten.
 Die Datenbank ist noch keine vollständige Anwendungs-API.
 
 Die Lebenszyklen von Druckaufträgen, Produktbereinigung,
-Parameterprüfung, Buchungsidempotenz, kontrollierte Reaktivierung,
+Parameterprüfung, Buchungsidempotenz,
 Kalibrierungsfreigabe und Profilaktualisierung werden in den
 nachfolgenden Arbeitspaketen ergänzt und getestet.
 
@@ -216,3 +215,13 @@ Die Migrationen 001 bis 003 bleiben unveraendert.
 
 Die automatische Auswahl konkurrierender Parameter
 wird in dieser Migration nicht festgelegt.
+
+
+## FM03-FAST-B2-B: Schema-Version 5
+
+005_manual_inventory.sql entfernt die automatische Archivierung,
+erweitert die Auswahl auf sämtliche aktiven Rollen und verbietet
+die Reaktivierung archivierter Rollen.
+
+Die Migrationen 001 bis 004 bleiben unverändert.
+Das Schema umfasst weiterhin 21 Tabellen und zwei Views.

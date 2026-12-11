@@ -500,8 +500,8 @@ class SpoolRegistry:
     ) -> dict:
         """Archive without deleting identity or historical data.
 
-        Empty balances are handled by the existing database trigger.
-        Inventory corrections and reactivation belong to FM02-E.
+        A zero balance never archives a spool automatically.
+        Archived spools cannot be reactivated.
         """
 
         spool_id = _identifier(spool_id)

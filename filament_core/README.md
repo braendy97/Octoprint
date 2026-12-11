@@ -56,7 +56,9 @@ Leere Platzhaltermodule werden nicht benötigt.
   eine konkrete Düsenkonfiguration.
 - Ein Druckerwechsel überträgt keinen bestätigten Kalibrierungsstatus.
 - Historische Verbrauchsdaten bleiben erhalten.
-- Leere Rollen sind für die aktive Auswahl zu sperren und zu archivieren.
+- Alle aktiven Rollen bleiben unabhängig vom Restbestand auswählbar.
+- Rollen werden ausschließlich nach manueller Bestätigung archiviert.
+- Archivierte Rollen werden nicht reaktiviert.
 - Referenzierte historische Datensätze dürfen nicht gelöscht werden.
 - Gewichte werden intern in ganzzahligen Mikrogramm gespeichert.
 - Die Anzeige erfolgt in geeigneten Gramm- oder Kilogrammeinheiten.
@@ -122,3 +124,20 @@ Vom Repository-Hauptverzeichnis aus:
     python -E -B -S -m unittest discover -s filament_core/tests -v
 
 Alle Tests arbeiten ausschließlich mit künstlichen Testdaten.
+
+
+## FM03-FAST-B2-B
+
+`roll_service.py` verbindet den bestehenden Produktkatalog,
+die Rollenverwaltung und den QR-Etikettenvorrat.
+
+Die manuelle Bestandskorrektur verwendet das unveränderliche
+Bestandsjournal. Unbekannte Bestände können erstmals angegeben
+werden. Eine Wägung bucht nicht automatisch Bestand.
+
+Bestätigte Druckparameter werden pro Rolle, Drucker und
+Düsenkonfiguration gespeichert. Eine Bestätigung benötigt keinen
+Heat Tower und keinen Kalibrierungsnachweis.
+
+Die Oberfläche, HA-Ingress und externe Schnittstellen folgen
+in den weiteren FM03-FAST-Arbeitspaketen.

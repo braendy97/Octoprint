@@ -62,14 +62,15 @@ aktualisiert. Eine bekannte Tara bleibt erhalten, wenn keine neue
 Tara angegeben wird.
 
 Eine Wägung führt noch nicht automatisch zu einer Bestandskorrektur.
-Die Bestandskorrektur wird in FM02-E implementiert.
+Die manuelle Bestandskorrektur ist über RollService verfügbar.
 
 ## Auswahl
 
-Aktive Rollen mit unbekanntem Bestand sind auswählbar.
+Aktive Rollen sind mit positivem, unbekanntem oder exakt
+null Restbestand auswählbar.
 
-Archivierte Rollen und Rollen mit bekanntem Nullbestand sind
-nicht für die aktive Auswahl verfügbar.
+Nur archivierte Rollen sind nicht mehr für die aktive
+Auswahl verfügbar.
 
 Die Auswahl sagt nichts über eine tatsächlich ausreichende
 Restmenge für einen konkreten Druck aus.
@@ -99,8 +100,9 @@ die Produktidentität.
 Eine manuelle Archivierung ist auch bei unbekanntem Bestand
 möglich.
 
-Reaktivierung irrtümlich archivierter Rollen und kontrollierte
-Bestandskorrekturen folgen im Bestandsmodul FM02-E.
+Archivierung erfolgt ausschließlich nach manueller Bestätigung.
+Archivierte Rollen werden nicht reaktiviert.
+Manuelle Bestandskorrekturen sind als Journalbuchung verfügbar.
 
 ## Technische Grenzen
 
@@ -132,3 +134,15 @@ Die gemeinsame Abfrage ist ueber ScopedProperties moeglich.
 
 Eine automatische Parameterpriorisierung wird dadurch
 noch nicht festgelegt. Siehe SCOPED_PROPERTIES.md.
+
+
+## FM03-FAST-B2-B
+
+Migration 005 ersetzt die automatische Archivierung durch die
+ausschließlich manuelle Archivierung.
+
+Ein unbekannter Bestand kann erstmals gesetzt werden.
+Ein bekannter Bestand wird über eine Korrekturbuchung angepasst.
+Unveränderte Bestände erzeugen keine zusätzliche Buchung.
+
+Die bestehende Rollenidentität und alle Buchungen bleiben erhalten.

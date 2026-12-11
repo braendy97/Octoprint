@@ -32,7 +32,7 @@ class ScopedPropertyTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(self.path),
-            4,
+            5,
         )
 
         context = database.open_database(self.path)
@@ -383,7 +383,7 @@ class ScopedPropertyTests(unittest.TestCase):
         path = self.path.parent / "version-three.sqlite3"
         migrations = database._load_migrations()
 
-        self.assertEqual(len(migrations), 4)
+        self.assertEqual(len(migrations), 5)
 
         with patch.object(
             database,
@@ -428,12 +428,12 @@ class ScopedPropertyTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(path),
-            4,
+            5,
         )
 
         self.assertEqual(
             database.initialize_database(path),
-            4,
+            5,
         )
 
         with database.open_database(path) as upgraded:

@@ -21,7 +21,7 @@ class DatabaseTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "test.sqlite3"
 
-        self.assertEqual(db.initialize_database(self.path), 4)
+        self.assertEqual(db.initialize_database(self.path), 5)
 
         self.connection_context = db.open_database(self.path)
         self.c = self.connection_context.__enter__()
@@ -173,14 +173,14 @@ class DatabaseTests(unittest.TestCase):
             self.scalar("PRAGMA application_id"),
             db.APPLICATION_ID,
         )
-        self.assertEqual(self.scalar("PRAGMA user_version"), 4)
+        self.assertEqual(self.scalar("PRAGMA user_version"), 5)
         self.assertEqual(self.scalar("PRAGMA foreign_keys"), 1)
 
     def test_idempotent_initialization(self):
-        self.assertEqual(db.initialize_database(self.path), 4)
+        self.assertEqual(db.initialize_database(self.path), 5)
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM schema_migrations"),
-            4,
+            5,
         )
 
     def test_integrity(self):
@@ -274,8 +274,8 @@ class DatabaseTests(unittest.TestCase):
         )
 
         invalid = db.Migration(
-            5,
-            "005_invalid.sql",
+            6,
+            "006_invalid.sql",
             sql,
             hashlib.sha256(sql.encode()).hexdigest(),
         )
@@ -298,19 +298,19 @@ class DatabaseTests(unittest.TestCase):
             0,
         )
 
-        self.assertEqual(self.scalar("PRAGMA user_version"), 4)
+        self.assertEqual(self.scalar("PRAGMA user_version"), 5)
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM schema_migrations"),
-            4,
+            5,
         )
 
-    def test_valid_fifth_migration(self):
+    def test_valid_sixth_migration(self):
         original = db._load_migrations()
         sql = "CREATE TABLE migration_probe(id INTEGER PRIMARY KEY);\n"
 
         migration = db.Migration(
-            5,
-            "005_probe.sql",
+            6,
+            "006_probe.sql",
             sql,
             hashlib.sha256(sql.encode()).hexdigest(),
         )
@@ -321,11 +321,11 @@ class DatabaseTests(unittest.TestCase):
             return_value=original + (migration,),
         ):
             self.assertEqual(
-                db.initialize_database(self.path), 5
+                db.initialize_database(self.path), 6
             )
 
             self.assertEqual(
-                db.initialize_database(self.path), 5
+                db.initialize_database(self.path), 6
             )
 
             with db.open_database(self.path) as connection:
@@ -333,12 +333,12 @@ class DatabaseTests(unittest.TestCase):
                     connection.execute(
                         "PRAGMA user_version"
                     ).fetchone()[0],
-                    5,
+                    6,
                 )
 
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM schema_migrations"),
-            5,
+            6,
         )
 
         with self.assertRaises(db.DatabaseError):
@@ -618,27 +618,52 @@ class DatabaseTests(unittest.TestCase):
 
         self.assertEqual(self.balance(spool), 1000)
 
-    def test_empty_spool_is_archived(self):
+    def test_zero_balance_requires_manual_archive(self):
         spool = self.spool(initial=1000)
 
-        self.booking(spool, "consumption", -1000, "empty")
+        self.booking(
+            spool, "consumption", -1000, "empty"
+        )
 
         self.assertEqual(self.balance(spool), 0)
 
         row = self.c.execute(
-            """
-            SELECT status, archive_reason, archived_at
-            FROM spools WHERE id = ?
-            """,
+            "SELECT * FROM spools WHERE id = ?",
             (spool,),
         ).fetchone()
 
-        self.assertEqual(row["status"], "archived")
-        self.assertEqual(row["archive_reason"], "empty")
-        self.assertIsNotNone(row["archived_at"])
+        self.assertEqual(row["status"], "active")
+        self.assertIsNone(row["archive_reason"])
+        self.assertIsNone(row["archived_at"])
 
         self.assertEqual(
-            self.scalar("SELECT COUNT(*) FROM selectable_spools"),
+            self.scalar(
+                "SELECT COUNT(*) FROM selectable_spools"
+            ),
+            1,
+        )
+
+        self.booking(
+            spool, "correction", 100, "corrected"
+        )
+
+        self.assertEqual(self.balance(spool), 100)
+
+        self.c.execute(
+            """
+            UPDATE spools
+            SET status = 'archived',
+                archive_reason = 'manual',
+                archived_at = '2026-01-01T00:00:00Z'
+            WHERE id = ?
+            """,
+            (spool,),
+        )
+
+        self.assertEqual(
+            self.scalar(
+                "SELECT COUNT(*) FROM selectable_spools"
+            ),
             0,
         )
 
@@ -696,6 +721,17 @@ class DatabaseTests(unittest.TestCase):
 
     def test_archived_spool_cannot_join_new_job(self):
         spool = self.spool(initial=0)
+
+        self.c.execute(
+            """
+            UPDATE spools
+            SET status = 'archived',
+                archive_reason = 'manual',
+                archived_at = '2026-01-01T00:00:00Z'
+            WHERE id = ?
+            """,
+            (spool,),
+        )
         printer = self.printer("Test printer")
         job = self.job(printer, self.nozzle(printer))
 
@@ -709,6 +745,17 @@ class DatabaseTests(unittest.TestCase):
 
         self.job_material(job, spool)
         self.booking(spool, "consumption", -1000, "empty")
+
+        self.c.execute(
+            """
+            UPDATE spools
+            SET status = 'archived',
+                archive_reason = 'manual',
+                archived_at = '2026-01-01T00:00:00Z'
+            WHERE id = ?
+            """,
+            (spool,),
+        )
 
         with self.assertRaises(sqlite3.IntegrityError):
             self.c.execute(

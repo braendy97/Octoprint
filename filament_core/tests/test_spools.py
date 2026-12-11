@@ -29,7 +29,7 @@ class SpoolTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(self.path),
-            4,
+            5,
         )
 
         context = database.open_database(self.path)
@@ -354,16 +354,26 @@ class SpoolTests(unittest.TestCase):
             1,
         )
 
-    def test_known_empty_spool_is_not_selectable(self):
+    def test_known_empty_spool_remains_selectable(self):
         spool = self.register(
             initial_remaining_g=0,
         )
 
-        self.assertEqual(spool["status"], "archived")
-        self.assertEqual(spool["archive_reason"], "empty")
+        self.assertEqual(spool["status"], "active")
+        self.assertIsNone(spool["archive_reason"])
         self.assertEqual(spool["remaining_weight_ug"], 0)
 
-        self.assertEqual(self.registry.list_selectable_spools(), [])
+        rows = self.registry.list_selectable_spools()
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], spool["id"])
+
+        self.registry.archive(spool["id"])
+
+        self.assertEqual(
+            self.registry.list_selectable_spools(),
+            [],
+        )
 
     def test_archived_spool_is_locked(self):
         spool = self.register()
@@ -540,7 +550,7 @@ class SpoolTests(unittest.TestCase):
 
         migrations = database._load_migrations()
 
-        self.assertEqual(len(migrations), 4)
+        self.assertEqual(len(migrations), 5)
 
         with patch.object(
             database,
@@ -589,12 +599,12 @@ class SpoolTests(unittest.TestCase):
 
         self.assertEqual(
             database.initialize_database(path),
-            4,
+            5,
         )
 
         self.assertEqual(
             database.initialize_database(path),
-            4,
+            5,
         )
 
         with database.open_database(path) as upgraded:
@@ -625,7 +635,7 @@ class SpoolTests(unittest.TestCase):
                 """
             ).fetchall()
 
-            self.assertEqual(len(applied), 4)
+            self.assertEqual(len(applied), 5)
 
             self.assertEqual(
                 applied[0]["checksum"],
