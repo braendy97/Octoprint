@@ -48,9 +48,17 @@ und Bestandskorrekturen. Die Buchungen sind unveränderlich.
 `spool_balances` berechnet den aktuellen Bestand.
 Ohne Eröffnungsbestand bleibt der Bestand NULL.
 
-`selectable_spools` enthält nur aktive Rollen mit positivem
-bekanntem Restbestand. Eine automatische Auswahl unbekannter
-oder vollständig verbrauchter Rollen ist nicht zulässig.
+Seit FM02-D1 enthält `selectable_spools` aktive Rollen mit
+positivem oder unbekanntem Restbestand.
+
+Ein unbekannter Bestand bleibt NULL und darf die manuelle
+Rollenauswahl, ASN-Profilauswahl oder Slotzuordnung nicht verhindern.
+Ein bekannter Nullbestand bleibt von der aktiven Auswahl ausgeschlossen.
+
+Gesamtgewicht, Taragewicht und Nenngewicht sind optional.
+Das gemessene Nettogewicht ist nur bei bekanntem Gesamtgewicht
+und bekannter Tara berechenbar. Eine neue Wägung ändert den
+gebuchten Bestand nicht automatisch.
 
 Bei Erreichen von exakt null wird die Rolle automatisch archiviert.
 Die bestehende physische Slotzuordnung bleibt erhalten,
@@ -156,3 +164,15 @@ Kalibrierungsfreigabe und Profilaktualisierung werden in den
 nachfolgenden Arbeitspaketen ergänzt und getestet.
 
 Keine Produktivdaten, keine Installation, keine Hardwarezugriffe.
+
+
+## FM02-D1: Schema-Version 2
+
+002_spool_weights.sql ergänzt das optionale Gesamtgewicht
+gross_weight_ug und aktualisiert selectable_spools.
+
+Migration 001 bleibt unverändert. Die Migration von einer
+bestehenden Version-1-Datenbank wird automatisch getestet.
+
+Die aktuelle Rollenverwaltung befindet sich in spools.py.
+Weitere fachliche Einzelheiten sind in SPOOLS.md beschrieben.

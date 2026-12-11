@@ -21,7 +21,7 @@ class DatabaseTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "test.sqlite3"
 
-        self.assertEqual(db.initialize_database(self.path), 1)
+        self.assertEqual(db.initialize_database(self.path), 2)
 
         self.connection_context = db.open_database(self.path)
         self.c = self.connection_context.__enter__()
@@ -173,14 +173,14 @@ class DatabaseTests(unittest.TestCase):
             self.scalar("PRAGMA application_id"),
             db.APPLICATION_ID,
         )
-        self.assertEqual(self.scalar("PRAGMA user_version"), 1)
+        self.assertEqual(self.scalar("PRAGMA user_version"), 2)
         self.assertEqual(self.scalar("PRAGMA foreign_keys"), 1)
 
     def test_idempotent_initialization(self):
-        self.assertEqual(db.initialize_database(self.path), 1)
+        self.assertEqual(db.initialize_database(self.path), 2)
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM schema_migrations"),
-            1,
+            2,
         )
 
     def test_integrity(self):
@@ -272,8 +272,8 @@ class DatabaseTests(unittest.TestCase):
         )
 
         invalid = db.Migration(
-            2,
-            "002_invalid.sql",
+            3,
+            "003_invalid.sql",
             sql,
             hashlib.sha256(sql.encode()).hexdigest(),
         )
@@ -296,19 +296,19 @@ class DatabaseTests(unittest.TestCase):
             0,
         )
 
-        self.assertEqual(self.scalar("PRAGMA user_version"), 1)
+        self.assertEqual(self.scalar("PRAGMA user_version"), 2)
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM schema_migrations"),
-            1,
+            2,
         )
 
-    def test_valid_second_migration(self):
+    def test_valid_third_migration(self):
         original = db._load_migrations()
         sql = "CREATE TABLE migration_probe(id INTEGER PRIMARY KEY);\n"
 
         migration = db.Migration(
-            2,
-            "002_probe.sql",
+            3,
+            "003_probe.sql",
             sql,
             hashlib.sha256(sql.encode()).hexdigest(),
         )
@@ -319,11 +319,11 @@ class DatabaseTests(unittest.TestCase):
             return_value=original + (migration,),
         ):
             self.assertEqual(
-                db.initialize_database(self.path), 2
+                db.initialize_database(self.path), 3
             )
 
             self.assertEqual(
-                db.initialize_database(self.path), 2
+                db.initialize_database(self.path), 3
             )
 
             with db.open_database(self.path) as connection:
@@ -331,12 +331,12 @@ class DatabaseTests(unittest.TestCase):
                     connection.execute(
                         "PRAGMA user_version"
                     ).fetchone()[0],
-                    2,
+                    3,
                 )
 
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM schema_migrations"),
-            2,
+            3,
         )
 
         with self.assertRaises(db.DatabaseError):
@@ -538,7 +538,7 @@ class DatabaseTests(unittest.TestCase):
 
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM selectable_spools"),
-            0,
+            1,
         )
 
         with self.assertRaises(sqlite3.IntegrityError):
