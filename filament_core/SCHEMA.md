@@ -1,0 +1,158 @@
+# FM02-B – SQLite-Datenmodell
+
+## Technische Anforderungen
+
+Python ab 3.11, SQLite ab 3.37.
+SQLite STRICT-Tabellen, Fremdschlüssel und atomare Transaktionen.
+
+Der Materialkern besitzt keinen fest eingebauten Produktivdatenbankpfad.
+Eine Datenbank wird nur über einen ausdrücklich angegebenen Pfad geöffnet.
+
+`initialize_database(path)` erstellt oder migriert eine Datenbank.
+`open_database(path)` öffnet ausschließlich vorhandene Datenbanken
+mit aktuellem, geprüftem Migrationsstand.
+
+Fremde SQLite-Datenbanken werden nicht übernommen.
+
+## Entitäten
+
+| Tabelle | Verantwortung |
+|---|---|
+| schema_migrations | Versionen und SHA256-Prüfsummen |
+| manufacturers | Hersteller |
+| material_products | Materialprodukte |
+| product_sources | Quellen und Herkunftsnachweise |
+| product_properties | Eigenschaften mit Herkunft |
+| batches | Materialchargen |
+| roll_sequence | Permanenter Nummernzähler |
+| spools | Physische Filamentrollen |
+| printers | Drucker |
+| nozzle_configs | Konkrete Düsenkonfigurationen |
+| print_jobs | Druckaufträge |
+| print_job_materials | Rollenzuordnung zum Druckauftrag |
+| inventory_entries | Bestands- und Verbrauchshistorie |
+| calibrations | Kalibrierungsstand je Rolle, Drucker und Düse |
+| calibration_values | Kalibrierungsparameter und Herkunft |
+| feeder_units | ACE oder andere Filamentzuführung |
+| feeder_slots | Filamentslots |
+| slot_assignments | Historische Slotbelegung |
+| asn_profile_mappings | Profilzuordnung und Synchronisationsstatus |
+
+## Bestandsberechnung
+
+Massen werden als ganzzahlige Mikrogramm gespeichert.
+
+`inventory_entries` enthält Eröffnungsbestand, Verbrauch
+und Bestandskorrekturen. Die Buchungen sind unveränderlich.
+
+`spool_balances` berechnet den aktuellen Bestand.
+Ohne Eröffnungsbestand bleibt der Bestand NULL.
+
+`selectable_spools` enthält nur aktive Rollen mit positivem
+bekanntem Restbestand. Eine automatische Auswahl unbekannter
+oder vollständig verbrauchter Rollen ist nicht zulässig.
+
+Bei Erreichen von exakt null wird die Rolle automatisch archiviert.
+Die bestehende physische Slotzuordnung bleibt erhalten,
+bis sie ausdrücklich beendet wird.
+
+Die spätere Bedienlogik muss einen bewussten Korrektur- und
+Reaktivierungsvorgang für irrtümlich archivierte Rollen anbieten.
+Eine automatische Wiederaktivierung ist nicht vorgesehen.
+
+## Permanente Rollennummern
+
+roll_serial ist unveränderlich.
+roll_number wird daraus als F0001, F0002 usw. erzeugt.
+
+Der Nummernzähler speichert die höchste reservierte Nummer.
+Kleinere und bereits verwendete Nummern dürfen nicht erneut
+vergeben werden.
+
+Für die spätere Produktivmigration sind Nummernlücken möglich.
+Nummernvergabe und Rollenerstellung müssen gemeinsam innerhalb
+einer Schreibtransaktion durchgeführt werden.
+
+Unbestätigte, zurückgerollte Transaktionen gelten noch nicht
+als veröffentlichte Rollennummern.
+
+## Materialeigenschaften
+
+Herstellerangaben, Messungen und Recherchewerte werden über
+Quellennachweise voneinander unterschieden.
+
+Fehlende Dichte wird durch das Fehlen einer entsprechenden
+Eigenschaft dargestellt, nicht durch einen erfundenen Wert.
+
+Die Auswahl zwischen mehreren Quellen und die fachliche
+Validierung der Materialparameter entstehen in FM02-C.
+
+## Kalibrierungen
+
+Eine Kalibrierung gehört genau einer physischen Rolle,
+einem Drucker und einer Düsenkonfiguration.
+
+Düsenkonfigurationen dürfen nicht nachträglich auf einen anderen
+Drucker oder einen anderen Durchmesser umgestellt werden.
+
+Neue Hardwarekonfigurationen erhalten neue Identitäten.
+
+Es gibt höchstens eine aktuell bestätigte Kalibrierung je Scope.
+
+Bestätigung, zulässige Parameterbereiche, Pflichtparameter,
+Versionshistorie, Schutz bestätigter Parameter und die
+Übernahme in Druckprofile werden in FM02-F implementiert.
+
+Eine Schema-Referenz allein bedeutet noch keine Druckfreigabe.
+
+## Druckaufträge und Verbrauch
+
+Quellsystem und externe Auftrags-ID identifizieren einen
+Druckauftrag eindeutig.
+
+Quellsystem und Ereignis-ID identifizieren eine Buchung eindeutig.
+Wiederholte Ereignisse lösen derzeit einen Constraint-Fehler aus.
+Die fachliche idempotente Behandlung identischer Wiederholungen
+entsteht in FM02-E.
+
+Eine auftragsbezogene Verbrauchsbuchung muss dieselbe Rolle
+referenzieren wie die zugehörige Materialzuordnung.
+
+## ACE und ASN
+
+Die Datenbank unterstützt mehrere Filamentzuführungen je Drucker
+und mehrere Slots je Zuführung.
+
+Ein Slot und eine physische Rolle können jeweils höchstens eine
+offene Slotzuordnung besitzen.
+
+Eine ASN-Profilzuordnung darf keine Kalibrierung eines anderen
+Scopes referenzieren.
+
+Die tatsächliche Schnittstellenkommunikation ist nicht Bestandteil
+dieser Migration.
+
+## Migrationen
+
+001_initial.sql ist die erste versionierte Schema-Migration.
+
+Die Migrationsdateien werden nach Veröffentlichung nicht verändert.
+Korrekturen erfolgen über neue nummerierte SQL-Dateien.
+
+Prüfsummen, SQLite application_id und user_version werden geprüft.
+Ausstehende Migrationen laufen in einer gemeinsamen Transaktion.
+
+SQL-Migrationen enthalten keine eigenen BEGIN-, COMMIT-,
+ROLLBACK- oder externen Datenzugriffsbefehle.
+
+## Noch nicht implementierte Geschäftslogik
+
+FM02-B definiert das Schema und grundlegende Datenbankinvarianten.
+Die Datenbank ist noch keine vollständige Anwendungs-API.
+
+Die Lebenszyklen von Druckaufträgen, Produktbereinigung,
+Parameterprüfung, Buchungsidempotenz, kontrollierte Reaktivierung,
+Kalibrierungsfreigabe und Profilaktualisierung werden in den
+nachfolgenden Arbeitspaketen ergänzt und getestet.
+
+Keine Produktivdaten, keine Installation, keine Hardwarezugriffe.
