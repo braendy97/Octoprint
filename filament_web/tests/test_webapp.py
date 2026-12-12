@@ -103,6 +103,123 @@ class WebTests(unittest.TestCase):
 
 
 
+
+
+    def fm07_research(self, **values):
+        return self.client.post(
+            "/research",
+            json=values,
+            headers={"X-Filament-CSRF": self.csrf},
+        )
+
+    def test_fm07_research_without_density_or_weight(self):
+        before = self.fm05_counts()
+        response = self.fm07_research(
+            manufacturer="Synthetic",
+            product_name="Basic PLA",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.research_calls), 1)
+        self.assertNotIn(
+            "density_g_cm3", self.research_calls[0]
+        )
+        self.assertNotIn(
+            "net_weight_g", self.research_calls[0]
+        )
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm07_invalid_optional_ean_does_not_block(self):
+        response = self.fm07_research(
+            manufacturer="Synthetic",
+            product_name="Basic PLA",
+            ean="1234567890123",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("ean", response.json["field_errors"])
+        self.assertNotIn("ean", self.research_calls[0])
+
+    def test_fm07_invalid_optional_number_is_visible(self):
+        response = self.fm07_research(
+            manufacturer="Synthetic",
+            product_name="Basic PLA",
+            density_g_cm3="1.24 g/cm3",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            "density_g_cm3", response.json["field_errors"]
+        )
+        self.assertNotIn(
+            "density_g_cm3", self.research_calls[0]
+        )
+
+    def test_fm07_german_decimal_value(self):
+        response = self.fm07_research(
+            manufacturer="Synthetic",
+            product_name="Basic PLA",
+            density_g_cm3="1,24",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.research_calls[0]["density_g_cm3"], 1.24
+        )
+
+    def test_fm07_conflicting_temperature_range(self):
+        response = self.fm07_research(
+            manufacturer="Synthetic",
+            product_name="Basic PLA",
+            nozzle_min_c="220",
+            nozzle_max_c="190",
+        )
+        self.assertEqual(response.status_code, 200)
+        for field in ("nozzle_min_c", "nozzle_max_c"):
+            self.assertIn(field, response.json["field_errors"])
+            self.assertNotIn(field, self.research_calls[0])
+
+    def test_fm07_insufficient_identity_no_provider_call(self):
+        response = self.fm07_research(material="PLA")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json["code"], "RESEARCH_IDENTITY"
+        )
+        self.assertIn(
+            "manufacturer", response.json["field_errors"]
+        )
+        self.assertEqual(self.research_calls, [])
+
+    def test_fm07_valid_ean_alone(self):
+        response = self.fm07_research(ean="4006381333931")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.research_calls), 1)
+
+    def test_fm07_provider_error_not_product_error(self):
+        def fail(product):
+            raise ValueError("INVALID_RESULT_FIELDS")
+
+        app = create_app(
+            self.root,
+            research_provider=fail,
+        )
+        app.testing = True
+        client = app.test_client()
+        client.get("/")
+
+        with client.session_transaction() as state:
+            csrf = state["csrf"]
+
+        response = client.post(
+            "/research",
+            json={
+                "manufacturer":"Synthetic",
+                "product_name":"Basic PLA",
+            },
+            headers={"X-Filament-CSRF":csrf},
+        )
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(
+            response.json["code"], "INVALID_RESULT_FIELDS"
+        )
+
     def fm06_rejected(self, field, **values):
         before = self.fm05_counts()
         response = self.fm05_new(**values)

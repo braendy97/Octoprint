@@ -1,3 +1,11 @@
+## 0.1.4
+
+- Field-specific research input diagnostics.
+- Ignore invalid optional research inputs with visible warnings.
+- Separate provider errors from product validation.
+- Preserve existing registration values.
+- No database migration.
+
 ## 0.1.3
 
 - Field-specific registration validation errors.
