@@ -8,7 +8,10 @@
 - Preserve historical evidence when correcting properties.
 - Require confirmation for shared manufacturer changes.
 - Prefill new rolls with current catalog values.
-- Printer editing follows in FM09-C.
+- Separate printer list and detail pages.
+- Protected printer metadata and nozzle renaming.
+- Preserve nozzle configuration identity and calibration scope.
+- Preserve ACE assignments and QR identity after printer renaming.
 - No database migration.
 
 ## 0.1.5

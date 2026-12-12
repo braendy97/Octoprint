@@ -270,6 +270,95 @@ class RollService:
             )
         ]
 
+
+    def get_printer(self, printer_id):
+        printer_id = positive_id(
+            printer_id, "printer_id"
+        )
+        row = self.connection.execute(
+            "SELECT * FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+
+        if row is None:
+            raise LookupError("Printer not found")
+
+        return dict(row)
+
+    def update_printer(
+        self, printer_id, name, *,
+        manufacturer=None, model=None,
+    ):
+        name = required_text(name, "printer name")
+        manufacturer = optional_text(
+            manufacturer, "manufacturer"
+        )
+        model = optional_text(model, "model")
+
+        if any(
+            "\x00" in value
+            for value in (name, manufacturer, model)
+            if value is not None
+        ):
+            raise RollServiceError("Invalid printer text")
+
+        with registration_step(self.connection):
+            self.get_printer(printer_id)
+
+            if any(
+                other["id"] != printer_id
+                and other["name"].casefold() == name.casefold()
+                for other in self.list_printers()
+            ):
+                raise RollServiceError(
+                    "Printer name already exists"
+                )
+
+            self.connection.execute(
+                """
+                UPDATE printers
+                SET name = ?, manufacturer = ?, model = ?
+                WHERE id = ?
+                """,
+                (name, manufacturer, model, printer_id),
+            )
+
+            return self.get_printer(printer_id)
+
+    def rename_nozzle(
+        self, printer_id, nozzle_id, name
+    ):
+        name = required_text(name, "nozzle name")
+
+        if "\x00" in name:
+            raise RollServiceError("Invalid nozzle name")
+
+        with registration_step(self.connection):
+            self._validate_scope(printer_id, nozzle_id)
+
+            if any(
+                other["id"] != nozzle_id
+                and other["name"].casefold() == name.casefold()
+                for other in self.list_nozzles(printer_id)
+            ):
+                raise RollServiceError(
+                    "Nozzle name already exists"
+                )
+
+            self.connection.execute(
+                """
+                UPDATE nozzle_configs
+                SET name = ?
+                WHERE id = ? AND printer_id = ?
+                """,
+                (name, nozzle_id, printer_id),
+            )
+
+            return next(
+                row for row in self.list_nozzles(printer_id)
+                if row["id"] == nozzle_id
+            )
+
     def list_nozzles(self, printer_id):
         printer_id = positive_id(
             printer_id,

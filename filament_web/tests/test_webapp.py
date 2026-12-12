@@ -458,6 +458,329 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.fm05_counts(), before)
 
+
+
+    def fm09_printer_revision(self, printer_id):
+        from html.parser import HTMLParser
+        import re
+
+        class Parser(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.revisions = []
+
+            def handle_starttag(self, tag, attrs):
+                values = dict(attrs)
+
+                if (
+                    tag == "input"
+                    and values.get("name") == "revision"
+                    and values.get("type") == "hidden"
+                ):
+                    self.revisions.append(
+                        values.get("value", "")
+                    )
+
+        response = self.client.get(
+            "/?page=printer&id="
+            + str(printer_id) + "&edit=1"
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        parser = Parser()
+        parser.feed(response.get_data(as_text=True))
+        parser.close()
+
+        revisions = set(parser.revisions)
+
+        self.assertEqual(len(revisions), 1)
+        revision = revisions.pop()
+
+        self.assertIsNotNone(
+            re.fullmatch(r"[0-9a-f]{64}", revision)
+        )
+
+        return revision
+
+    def fm09_printer_edit(self, printer_id, **values):
+        data = {
+            "printer_id": str(printer_id),
+            "revision": self.fm09_printer_revision(printer_id),
+        }
+        data.update(values)
+        return self.post("printer_edit", **data)
+
+    def test_fm09_printer_detail_read_only(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        page = self.client.get(
+            "/?page=printer&id=" + str(p1)
+        )
+
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'id="printer-detail"', page.data)
+        self.assertIn(b'id="printer-edit-button"', page.data)
+        self.assertNotIn(b'id="printer-edit-form"', page.data)
+        self.assertNotIn(b'id="printer-list"', page.data)
+        self.assertIn(b"Synthetic Mega X", page.data)
+
+    def test_fm09_printer_edit_mode(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        response = self.client.get(
+            "/?page=printer&id=" + str(p1) + "&edit=1"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="printer-edit-form"', response.data)
+        self.assertIn(b'id="new-nozzle-form"', response.data)
+        self.assertIn(b"Abbrechen", response.data)
+
+    def test_fm09_printer_update_preserves_profile(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        self.assertEqual(self.fm05_new().status_code, 303)
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            service = RollService(c)
+            service.confirm_parameters(
+                "F0001", p1, n1,
+                {"nozzle_temperature_c": 210},
+                confirmed=True,
+                confirmed_by="synthetic-user",
+            )
+            before = service.get_confirmed_parameters(
+                "F0001", p1, n1
+            )
+            nozzles = service.list_nozzles(p1)
+
+        response = self.fm09_printer_edit(
+            p1,
+            name="Mega X Workshop",
+            manufacturer="Anycubic",
+            model="Mega X",
+        )
+
+        self.assertEqual(response.status_code, 303)
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            service = RollService(c)
+            self.assertEqual(
+                service.get_printer(p1)["name"],
+                "Mega X Workshop",
+            )
+            self.assertEqual(service.list_nozzles(p1), nozzles)
+            self.assertEqual(
+                service.get_confirmed_parameters(
+                    "F0001", p1, n1
+                ),
+                before,
+            )
+
+    def test_fm09_printer_duplicate_name_rejected(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        response = self.fm09_printer_edit(
+            p1, name="Synthetic Kobra S1"
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            self.assertEqual(
+                RollService(c).get_printer(p1)["name"],
+                "Synthetic Mega X",
+            )
+
+    def test_fm09_printer_stale_revision_rejected(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        response = self.fm09_printer_edit(
+            p1,
+            name="Stale edit",
+            revision="0" * 64,
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            self.assertEqual(
+                RollService(c).get_printer(p1)["name"],
+                "Synthetic Mega X",
+            )
+
+    def test_fm09_nozzle_rename_preserves_identity(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            before = RollService(c).list_nozzles(p1)[0]
+
+        response = self.post(
+            "nozzle_rename",
+            printer_id=str(p1),
+            nozzle_id=str(n1),
+            revision=self.fm09_printer_revision(p1),
+            name="Standard nozzle",
+        )
+
+        self.assertEqual(response.status_code, 303)
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            after = RollService(c).list_nozzles(p1)[0]
+
+        expected = dict(before)
+        expected["name"] = "Standard nozzle"
+        self.assertEqual(after, expected)
+
+    def test_fm09_nozzle_physical_identity_protected(self):
+        (p1,n1), (p2,n2) = self.fm05_scopes()[:2]
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            before = RollService(c).list_nozzles(p1)
+
+        revision = self.fm09_printer_revision(p1)
+
+        for extra in (
+            {"diameter_um": "250"},
+            {"nozzle_material": "Steel"},
+            {"nozzle_id": str(n2)},
+        ):
+            data = {
+                "printer_id": str(p1),
+                "nozzle_id": str(n1),
+                "name": "Invalid change",
+                "revision": revision,
+            }
+            data.update(extra)
+
+            self.assertEqual(
+                self.post("nozzle_rename", **data).status_code,
+                400,
+            )
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            self.assertEqual(
+                RollService(c).list_nozzles(p1), before
+            )
+
+    def test_fm09_new_nozzle_separate_configuration(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        response = self.post(
+            "nozzle",
+            printer_id=str(p1),
+            name="Fine steel",
+            diameter_um="250",
+            nozzle_material="Steel",
+        )
+
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("page=printer", response.headers["Location"])
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            rows = RollService(c).list_nozzles(p1)
+
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(
+                {row["diameter_um"] for row in rows},
+                {250, 400},
+            )
+            self.assertEqual(
+                next(row for row in rows if row["id"] == n1)
+                ["diameter_um"],
+                400,
+            )
+
+    def test_fm09_kobra_rename_preserves_slots_and_qr(self):
+        from filament_web.app import list_kobra_slots
+
+        self.assertEqual(
+            self.post(
+                "setup_slots", confirmed="yes"
+            ).status_code,
+            303,
+        )
+
+        self.assertEqual(self.fm05_new().status_code, 303)
+
+        self.assertEqual(
+            self.post(
+                "assign_slot",
+                roll_number="F0001",
+                slot_code="ACE2",
+                confirmed="yes",
+            ).status_code,
+            303,
+        )
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            before = list_kobra_slots(c)
+            printer_id = before[0]["printer_id"]
+
+        urls = self.client.get(
+            "/labels?slots=1&export=urls"
+        ).data
+
+        response = self.fm09_printer_edit(
+            printer_id,
+            name="Kobra S1 Wohnzimmer",
+            manufacturer="Anycubic",
+            model="Kobra S1",
+        )
+
+        self.assertEqual(response.status_code, 303)
+
+        self.assertEqual(
+            self.post(
+                "setup_slots", confirmed="yes"
+            ).status_code,
+            303,
+        )
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            self.assertEqual(list_kobra_slots(c), before)
+            self.assertEqual(
+                len(RollService(c).list_printers()), 1
+            )
+
+        self.assertEqual(
+            self.client.get(
+                "/labels?slots=1&export=urls"
+            ).data,
+            urls,
+        )
+
+        page = self.client.get(
+            "/?page=printer&id=" + str(printer_id)
+        )
+        self.assertIn(b"F0001", page.data)
+
+        self.assertEqual(
+            self.client.get("/?slot=ACE2").status_code,
+            200,
+        )
+
+    def test_fm09_printer_slots_are_not_shown_for_other_printer(self):
+        (p1,n1), *_ = self.fm05_scopes()
+
+        self.assertEqual(
+            self.post(
+                "setup_slots", confirmed="yes"
+            ).status_code,
+            303,
+        )
+
+        response = self.client.get(
+            "/?page=printer&id=" + str(p1)
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(
+            b'./labels?slots=1',
+            response.data,
+        )
+
     def test_fm09_catalog_is_default_page(self):
         self.assertEqual(self.fm05_new().status_code, 303)
         response = self.client.get("/")
