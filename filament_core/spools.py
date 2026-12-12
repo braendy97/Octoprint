@@ -17,6 +17,7 @@ from .contracts import (
 )
 
 from .database import transaction
+from .database import registration_step
 
 from .products import ProductCatalogue
 
@@ -290,7 +291,7 @@ class SpoolRegistry:
         else:
             opening_note = "Reported opening balance"
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             self.catalogue.get_product(product_id)
 
             batch_id = self._batch_id(

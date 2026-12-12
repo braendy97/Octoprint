@@ -99,6 +99,256 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
 
 
+
+
+    def fm05_new(self, **overrides):
+        data = {
+            "manufacturer": "FM05 Synthetic",
+            "product_name": "Basic PLA",
+            "material": "PLA",
+            "color": "Turquoise",
+        }
+        data.update(overrides)
+        return self.post("register_unified", **data)
+
+    def fm05_counts(self):
+        with open_database(self.root / "filament.sqlite3") as c:
+            return {
+                name: c.execute(
+                    "SELECT COUNT(*) FROM " + name
+                ).fetchone()[0]
+                for name in (
+                    "manufacturers", "material_products",
+                    "spools", "qr_labels", "batches",
+                    "product_sources", "product_properties",
+                    "calibrations", "calibration_values",
+                )
+            }
+
+    def fm05_scopes(self):
+        with open_database(self.root / "filament.sqlite3") as c:
+            service = RollService(c)
+            p1 = service.create_printer("Synthetic Mega X")
+            p2 = service.create_printer("Synthetic Kobra S1")
+            n1 = service.create_nozzle(p1, "0.4 mm", 400)
+            n2 = service.create_nozzle(p2, "0.4 mm", 400)
+            n3 = service.create_nozzle(p2, "0.25 mm", 250)
+            return (p1,n1), (p2,n2), (p2,n3)
+
+    def test_fm05_unified_empty_catalogue(self):
+        result = self.fm05_new()
+        self.assertEqual(result.status_code, 303)
+        self.assertIn("roll=F0001", result.headers["Location"])
+        counts = self.fm05_counts()
+        self.assertEqual(counts["manufacturers"], 1)
+        self.assertEqual(counts["material_products"], 1)
+        self.assertEqual(counts["spools"], 1)
+
+    def test_fm05_automatic_material_reuse(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        self.assertEqual(self.fm05_new().status_code, 303)
+        counts = self.fm05_counts()
+        self.assertEqual(counts["material_products"], 1)
+        self.assertEqual(counts["spools"], 2)
+
+    def test_fm05_distinct_colour_not_merged(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        self.assertEqual(
+            self.fm05_new(color="Red").status_code, 303
+        )
+        self.assertEqual(
+            self.fm05_counts()["material_products"], 2
+        )
+
+    def test_fm05_atomic_rollback_invalid_weight(self):
+        before = self.fm05_counts()
+        result = self.fm05_new(remaining="-1", batch_code="ABC")
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.fm05_counts(), before)
+        self.assertIn(b"Turquoise", result.data)
+
+    def test_fm05_atomic_rollback_invalid_label(self):
+        before = self.fm05_counts()
+        result = self.fm05_new(roll_number="F9999")
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm05_free_label_registration(self):
+        self.post("reserve", count="1")
+        result = self.fm05_new(
+            roll_number="F0001",
+            net_weight_g="1000",
+            remaining="750",
+            estimated="yes",
+            batch_code="ABC",
+        )
+        self.assertEqual(result.status_code, 303)
+        self.assertIn("roll=F0001", result.headers["Location"])
+        self.assertEqual(self.fm05_counts()["qr_labels"], 1)
+        with open_database(self.root / "filament.sqlite3") as c:
+            row = RollService(c).get_roll("F0001")
+            self.assertEqual(row["nominal_net_weight_ug"], 1000000000)
+            self.assertEqual(row["remaining_weight_ug"], 750000000)
+            self.assertEqual(row["batch_code"], "ABC")
+
+    def test_fm05_calibration_at_registration(self):
+        first, second, third = self.fm05_scopes()
+        scope = ":".join(map(str,first))
+        result = self.fm05_new(
+            scope=scope,
+            nozzle_temp="210",
+            calibration_kind="heat_tower",
+            calibration_date="2026-12-09",
+            confirmed="yes",
+        )
+        self.assertEqual(result.status_code, 303)
+        with open_database(self.root / "filament.sqlite3") as c:
+            service = RollService(c)
+            profile = service.get_confirmed_parameters("F0001",*first)
+            self.assertEqual(
+                profile["parameters"]["nozzle_temperature_c"]["value"],
+                210,
+            )
+            self.assertEqual(profile["calibration_date"], "2026-12-09")
+            self.assertIn("heat_tower", profile["notes"])
+            self.assertIsNone(
+                service.get_confirmed_parameters("F0001",*second)
+            )
+
+    def test_fm05_calibration_requires_confirmation(self):
+        first, second, third = self.fm05_scopes()
+        before = self.fm05_counts()
+        result = self.fm05_new(
+            scope=":".join(map(str,first)),
+            nozzle_temp="210",
+        )
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm05_profile_isolation_and_partial_update(self):
+        first, second, third = self.fm05_scopes()
+        self.assertEqual(self.fm05_new().status_code, 303)
+
+        for scope, temperature in (
+            (first,210),(second,205),(third,215)
+        ):
+            result = self.post(
+                "calibration_result",
+                roll_number="F0001",
+                scope=":".join(map(str,scope)),
+                nozzle_temp=str(temperature),
+                calibration_kind="heat_tower",
+                confirmed="yes",
+            )
+            self.assertEqual(result.status_code, 303)
+
+        result = self.post(
+            "calibration_result",
+            roll_number="F0001",
+            scope=":".join(map(str,first)),
+            flow_percent="98",
+            calibration_kind="flow",
+            confirmed="yes",
+        )
+        self.assertEqual(result.status_code, 303)
+
+        with open_database(self.root / "filament.sqlite3") as c:
+            service = RollService(c)
+            for scope, temperature in (
+                (first,210),(second,205),(third,215)
+            ):
+                profile = service.get_confirmed_parameters(
+                    "F0001",*scope
+                )
+                self.assertEqual(
+                    profile["parameters"]["nozzle_temperature_c"]["value"],
+                    temperature,
+                )
+                if scope == first:
+                    self.assertEqual(
+                        profile["parameters"]["flow_percent"]["value"],
+                        98,
+                    )
+                else:
+                    self.assertNotIn(
+                        "flow_percent",profile["parameters"]
+                    )
+
+            self.assertEqual(
+                c.execute(
+                    "SELECT COUNT(*) FROM calibrations "
+                    "WHERE status='superseded'"
+                ).fetchone()[0],1,
+            )
+
+    def test_fm05_invalid_calibration_scope_rolls_back(self):
+        first, second, third = self.fm05_scopes()
+        before = self.fm05_counts()
+        result = self.fm05_new(
+            scope=str(first[0])+":"+str(second[1]),
+            nozzle_temp="210",
+            confirmed="yes",
+        )
+        self.assertEqual(result.status_code,400)
+        self.assertEqual(self.fm05_counts(),before)
+
+    def test_fm05_single_form_and_no_mandatory_catalogue(self):
+        page = self.client.get("/")
+        self.assertEqual(page.status_code,200)
+        self.assertIn(b'name="action" value="register_unified"',page.data)
+        self.assertNotIn(b'name="product_id" required',page.data)
+        self.assertEqual(page.data.count(b'id="product-form"'),1)
+        self.assertIn(b"Kalibrierungsdrucke",page.data)
+        self.assertIn(b'id="photo-previews"',page.data)
+
+    def test_fm05_optional_values_remain_optional(self):
+        self.assertEqual(self.fm05_new().status_code,303)
+        self.assertEqual(self.fm05_counts()["calibrations"],0)
+        with open_database(self.root / "filament.sqlite3") as c:
+            row = RollService(c).get_roll("F0001")
+            self.assertIsNone(row["remaining_weight_ug"])
+            self.assertEqual(row["status"],"active")
+
+    def test_fm05_invalid_calibration_kind_rejected(self):
+        first, second, third = self.fm05_scopes()
+        self.assertEqual(self.fm05_new().status_code,303)
+        before = self.fm05_counts()
+        result = self.post(
+            "calibration_result",
+            roll_number="F0001",
+            scope=":".join(map(str,first)),
+            calibration_kind="heat_tower",
+            flow_percent="98",
+            confirmed="yes",
+        )
+        self.assertEqual(result.status_code,400)
+        self.assertEqual(self.fm05_counts(),before)
+
+    def test_fm05_ordinary_nested_transaction_still_rejected(self):
+        from filament_core.database import transaction, DatabaseError
+        with open_database(self.root / "filament.sqlite3") as c:
+            with transaction(c):
+                with self.assertRaises(DatabaseError):
+                    with transaction(c):
+                        pass
+
+    def test_fm05_unified_source_metadata_preserved(self):
+        self.assertEqual(
+            self.fm05_new(
+                nozzle_min_c="190",
+                nozzle_max_c="220",
+                density_g_cm3="1.24",
+            ).status_code,303,
+        )
+        with open_database(self.root / "filament.sqlite3") as c:
+            service = RollService(c)
+            product = service.catalogue.list_products()[0]
+            props = service.catalogue.list_properties(product["id"])
+            keys = {item["property_key"] for item in props}
+            self.assertTrue({
+                "nozzle_min_c","nozzle_max_c","density_g_cm3"
+            } <= keys)
+
     def test_fm04_free_qr_scan_is_read_only(self):
         self.post("reserve", count="1")
         response = self.client.get("/?scan=F0001")

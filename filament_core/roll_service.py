@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from .contracts import grams_to_micrograms
 from .database import transaction
+from .database import registration_step
 from .labels import LabelRegistry
 from .products import ProductCatalogue
 from .spools import SpoolRegistry, SpoolError
@@ -35,6 +36,10 @@ PARAMETER_RULES = {
     "bed_temperature_c": ("C", 0, 200, True),
     "cooling_fan_percent": ("%", 0, 100, True),
     "max_print_speed_mm_s": ("mm/s", 0, 2000, False),
+    "flow_percent": ("%", 0, 200, False),
+    "retraction_mm": ("mm", 0, 30, True),
+    "pressure_advance": ("s", 0, 10, True),
+    "max_volumetric_flow_mm3_s": ("mm3/s", 0, 500, False),
 }
 
 
@@ -403,7 +408,7 @@ class RollService:
 
         values = validated_parameters(parameters)
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             row = self.get_roll(roll_number)
 
             if row["status"] != "active":

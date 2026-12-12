@@ -11,6 +11,7 @@ import re
 import sqlite3
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -126,6 +127,39 @@ def transaction(
     except BaseException:
         connection.rollback()
         raise
+
+
+
+# Only explicitly selected registration operations may join
+# the outer composite registration transaction. Ordinary
+# nested transaction() calls remain forbidden.
+_registration_connection = ContextVar(
+    "registration_connection", default=None
+)
+
+
+@contextmanager
+def registration_transaction(connection):
+    if _registration_connection.get() is not None:
+        raise DatabaseError("Nested registration is forbidden")
+
+    with transaction(connection):
+        token = _registration_connection.set(connection)
+        try:
+            yield connection
+        finally:
+            _registration_connection.reset(token)
+
+
+@contextmanager
+def registration_step(connection):
+    if _registration_connection.get() is connection:
+        if not connection.in_transaction:
+            raise DatabaseError("Registration transaction missing")
+        yield connection
+    else:
+        with transaction(connection):
+            yield connection
 
 
 def _pragma_int(

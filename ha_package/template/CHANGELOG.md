@@ -1,3 +1,12 @@
+## 0.1.2
+
+- Unified material recognition and roll registration.
+- Atomic creation and reuse of material catalogue entries.
+- Optional weights, batch and individual print profiles.
+- User-reported calibration results and scoped history.
+- Simplified navigation and individual photo removal.
+- No database migration or automatic printer operation.
+
 # 0.1.1
 
 - Permanent HA QR links for roll registration and lookup.

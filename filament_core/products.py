@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .contracts import SQLITE_INT_MAX
 from .database import transaction
+from .database import registration_step
 
 
 SOURCE_KINDS = frozenset({
@@ -234,7 +235,7 @@ class ProductCatalogue:
         name = _required_text(name, "manufacturer name")
         website = _website(website)
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             result = self.connection.execute(
                 """
                 INSERT INTO manufacturers(name, website)
@@ -364,7 +365,7 @@ class ProductCatalogue:
             rgb_hex,
         )
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             self.get_manufacturer(manufacturer_id)
 
             result = self.connection.execute(
@@ -473,7 +474,7 @@ class ProductCatalogue:
         if not properties and locator is None and evidence is None:
             raise CatalogueError("Empty source is not meaningful")
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             self.get_product(product_id)
 
             result = self.connection.execute(
