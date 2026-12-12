@@ -105,6 +105,123 @@ class WebTests(unittest.TestCase):
 
 
 
+
+
+    def test_fm08_www_manufacturer_website_registration(self):
+        response = self.fm05_new(
+            manufacturer_url="www.example.invalid"
+        )
+        self.assertEqual(response.status_code, 303)
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            makers = RollService(
+                connection
+            ).catalogue.list_manufacturers()
+
+        self.assertEqual(len(makers), 1)
+        self.assertEqual(
+            makers[0]["website"],
+            "https://www.example.invalid",
+        )
+        self.assertEqual(self.fm05_counts()["spools"], 1)
+
+    def test_fm08_bare_domain_with_path_registration(self):
+        response = self.fm05_new(
+            manufacturer_url="example.invalid/filament"
+        )
+        self.assertEqual(response.status_code, 303)
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            makers = RollService(
+                connection
+            ).catalogue.list_manufacturers()
+
+        self.assertEqual(
+            makers[0]["website"],
+            "https://example.invalid/filament",
+        )
+
+    def test_fm08_existing_http_https_remain_unchanged(self):
+        from filament_web.product_validation import clean_product
+
+        for value in (
+            "http://www.example.invalid",
+            "https://www.example.invalid",
+            "https://example.invalid/path?x=1",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    clean_product(
+                        {"manufacturer_url": value}
+                    )["manufacturer_url"],
+                    value,
+                )
+
+    def test_fm08_blank_manufacturer_website_optional(self):
+        response = self.fm05_new(manufacturer_url="")
+        self.assertEqual(response.status_code, 303)
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            makers = RollService(
+                connection
+            ).catalogue.list_manufacturers()
+
+        self.assertIsNone(makers[0]["website"])
+
+    def test_fm08_manufacturer_website_security_preserved(self):
+        from filament_web.product_validation import clean_product
+
+        for value in (
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.invalid",
+            "https://user:pass@example.invalid",
+            "not a website",
+            "www.",
+            "example.invalid:99999",
+            "//example.invalid",
+            "example.invalid\\path",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    clean_product(
+                        {"manufacturer_url": value}
+                    )
+
+        self.fm06_rejected(
+            "manufacturer_url",
+            manufacturer_url="javascript:alert(1)",
+        )
+
+        # Datasheet validation remains unchanged.
+        with self.assertRaises(ValueError):
+            clean_product(
+                {"datasheet_url": "www.example.invalid"}
+            )
+
+    def test_fm08_www_manufacturer_website_research(self):
+        response = self.fm07_research(
+            manufacturer="Synthetic",
+            product_name="Basic PLA",
+            manufacturer_url="www.example.invalid",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json["field_errors"], {}
+        )
+        self.assertEqual(len(self.research_calls), 1)
+        self.assertEqual(
+            self.research_calls[0]["manufacturer_url"],
+            "https://www.example.invalid",
+        )
+
     def fm07_research(self, **values):
         return self.client.post(
             "/research",

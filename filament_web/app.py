@@ -706,7 +706,7 @@ def create_app(
                 continue
 
             try:
-                clean_product({field: raw})
+                cleaned = clean_product({field: raw})
 
                 if "\\x00" in raw:
                     raise ValueError("Invalid text")
@@ -714,7 +714,7 @@ def create_app(
                 if field.endswith("_url"):
                     if any(c.isspace() for c in raw):
                         raise ValueError("Invalid URL")
-                    _ = urlsplit(raw).port
+                    _ = urlsplit(cleaned[field]).port
 
             except (ValueError, TypeError, ArithmeticError):
                 if field == "ean":
@@ -722,6 +722,12 @@ def create_app(
                         "EAN/GTIN muss eine gültige "
                         "Strichcodenummer mit Prüfziffer sein. "
                         "Falls unbekannt, Feld leer lassen."
+                    )
+                elif field == "manufacturer_url":
+                    message = (
+                        "Bitte eine Internetadresse wie "
+                        "www.hersteller.de eingeben oder leer lassen. "
+                        "https:// ist nicht erforderlich."
                     )
                 elif field.endswith("_url"):
                     message = (

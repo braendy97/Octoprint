@@ -1,3 +1,11 @@
+## 0.1.5
+
+- Accept manufacturer websites without URL schemes.
+- Add HTTPS automatically for valid domain shorthand.
+- Keep manufacturer websites optional.
+- Retain URL security checks and existing data.
+- No database migration.
+
 ## 0.1.4
 
 - Field-specific research input diagnostics.

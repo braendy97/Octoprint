@@ -22,6 +22,71 @@ def canonical_ean(value):
         raise ValueError('EAN_CHECK_DIGIT_INVALID')
     return value.zfill(14)
 
+
+def normalize_manufacturer_url(value):
+    """Allow a normal domain without requiring a URL scheme."""
+    if not isinstance(value, str):
+        raise ValueError('PRODUCT_URL_INVALID')
+
+    value = value.strip()
+
+    if not value:
+        return value
+
+    if (
+        any(
+            c.isspace() or ord(c) < 32 or ord(c) == 127
+            for c in value
+        )
+        or '\\' in value
+    ):
+        raise ValueError('PRODUCT_URL_INVALID')
+
+    explicit = bool(
+        re.match(r'^https?://', value, re.IGNORECASE)
+    )
+
+    if not explicit:
+        if '://' in value or value.startswith(('/', '#', '?')):
+            raise ValueError('PRODUCT_URL_INVALID')
+
+        value = 'https://' + value
+
+    if len(value) > 1024:
+        raise ValueError('PRODUCT_TEXT_TOO_LONG')
+
+    parts = urlparse(value)
+
+    if (
+        parts.scheme.lower() not in ('http', 'https')
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError('PRODUCT_URL_INVALID')
+
+    # Validate an optional port.
+    _ = parts.port
+
+    if not explicit:
+        # A shorthand must be a real domain-shaped
+        # address, not arbitrary text or a URI scheme.
+        hostname = parts.hostname.encode('idna').decode('ascii')
+        hostname = hostname.removesuffix('.')
+
+        if '.' not in hostname or len(hostname) > 253:
+            raise ValueError('PRODUCT_URL_INVALID')
+
+        for label in hostname.split('.'):
+            if not re.fullmatch(
+                r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?',
+                label,
+            ):
+                raise ValueError('PRODUCT_URL_INVALID')
+
+    return value
+
+
 def clean_product(data):
     if not isinstance(data, dict):
         raise ValueError('PRODUCT_INVALID')
@@ -39,6 +104,8 @@ def clean_product(data):
             raise ValueError('PRODUCT_TEXT_TOO_LONG')
         if name == 'ean':
             canonical_ean(value)
+        if name == 'manufacturer_url':
+            value = normalize_manufacturer_url(value)
         if name.endswith('_url'):
             url = urlparse(value)
             if url.scheme not in ('http', 'https'):
