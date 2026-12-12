@@ -3,7 +3,12 @@
 - Separate catalog, registration, printer and label pages.
 - Read-only QR reprinting by existing number range.
 - Preserve permanent QR identities and existing scan flows.
-- Material and printer editing follows in FM09-B/C.
+- Searchable material catalog and separate read-only details.
+- Explicit material edit mode and atomic validation.
+- Preserve historical evidence when correcting properties.
+- Require confirmation for shared manufacturer changes.
+- Prefill new rolls with current catalog values.
+- Printer editing follows in FM09-C.
 - No database migration.
 
 ## 0.1.5

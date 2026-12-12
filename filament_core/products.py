@@ -257,7 +257,7 @@ class ProductCatalogue:
         name = _required_text(name, "manufacturer name")
         website = _website(website)
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             self.get_manufacturer(manufacturer_id)
 
             self.connection.execute(
@@ -412,7 +412,7 @@ class ProductCatalogue:
             rgb_hex,
         )
 
-        with transaction(self.connection):
+        with registration_step(self.connection):
             self.get_product(product_id)
 
             self.connection.execute(

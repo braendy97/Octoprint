@@ -6,6 +6,8 @@ Production access restrictions belong to the HA ingress deployment.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import importlib.util
 import secrets
 import sqlite3
@@ -91,6 +93,287 @@ def product_data(form):
 
     return clean_product(result)
 
+
+
+
+MATERIAL_BASE_FIELDS = {
+    "manufacturer": "manufacturer_name",
+    "manufacturer_url": "manufacturer_website",
+    "product_name": "name",
+    "material": "material_family",
+    "color": "color_name",
+    "sku": "article_number",
+    "rgb_hex": "rgb_hex",
+}
+
+MATERIAL_PROPERTY_FIELDS = (
+    (TEXT_FIELDS | set(NUMBER_FIELDS))
+    - set(MATERIAL_BASE_FIELDS)
+)
+
+MATERIAL_CORRECTION_LOCATOR = "fm09:material-correction:v1"
+
+
+def material_view(service, product_id):
+    """Build the current material view without writing data."""
+    catalogue = service.catalogue
+    product = catalogue.get_product(product_id)
+
+    values = {
+        key: product[column]
+        for key, column in MATERIAL_BASE_FIELDS.items()
+        if product.get(column) is not None
+    }
+
+    sources = catalogue.list_sources(product_id)
+    properties = catalogue.list_properties(product_id)
+
+    corrections = [
+        item for item in sources
+        if item["source_kind"] == "manual"
+        and item["locator"] == MATERIAL_CORRECTION_LOCATOR
+    ]
+
+    correction_ids = {
+        item["id"] for item in corrections
+    }
+
+    conflicts = set()
+
+    def unpack(row):
+        return (
+            row["number_value"]
+            if row["number_value"] is not None
+            else row["text_value"]
+        )
+
+    for key in MATERIAL_PROPERTY_FIELDS:
+        original = [
+            unpack(row)
+            for row in properties
+            if row["property_key"] == key
+            and row["source_id"] not in correction_ids
+        ]
+
+        if original:
+            if all(value == original[0] for value in original):
+                values[key] = original[0]
+            else:
+                conflicts.add(key)
+
+    # Explicit manual corrections take precedence in this
+    # material view, without destroying historical evidence.
+    for item in corrections:
+        payload = json.loads(item["evidence"])
+
+        cleared = payload.get("cleared", [])
+
+        if not isinstance(cleared, list):
+            raise ValueError("Invalid material correction")
+
+        for key in cleared:
+            if key not in MATERIAL_PROPERTY_FIELDS:
+                raise ValueError("Invalid cleared property")
+
+            values.pop(key, None)
+            conflicts.discard(key)
+
+        for row in properties:
+            if row["source_id"] != item["id"]:
+                continue
+
+            key = row["property_key"]
+
+            if key not in MATERIAL_PROPERTY_FIELDS:
+                raise ValueError("Invalid corrected property")
+
+            values[key] = unpack(row)
+            conflicts.discard(key)
+
+    revision_payload = json.dumps(
+        {
+            "product": product,
+            "sources": sources,
+            "properties": properties,
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+    )
+
+    revision = hashlib.sha256(
+        revision_payload.encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "product": product,
+        "values": values,
+        "conflicts": sorted(conflicts),
+        "sources": sources,
+        "properties": properties,
+        "revision": revision,
+    }
+
+
+def update_material(service, form, product_id):
+    """Save explicit corrections without touching physical rolls."""
+    import re
+    from urllib.parse import urlsplit
+
+    current = material_view(service, product_id)
+
+    if not secrets.compare_digest(
+        form.get("revision", ""),
+        current["revision"],
+    ):
+        raise ValueError("Material changed since opening")
+
+    catalogue = service.catalogue
+    product = current["product"]
+    before = current["values"]
+    values = dict(before)
+
+    allowed = TEXT_FIELDS | set(NUMBER_FIELDS) | {"rgb_hex"}
+
+    for key in allowed:
+        if key not in form:
+            continue
+
+        raw = optional(form, key)
+
+        if raw is None:
+            values.pop(key, None)
+            continue
+
+        if "\x00" in raw:
+            raise ValueError("Invalid material text")
+
+        if key == "rgb_hex":
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", raw):
+                raise ValueError("Invalid RGB")
+
+            values[key] = raw.upper()
+            continue
+
+        value = raw
+
+        if key in NUMBER_FIELDS:
+            value = float(raw.replace(",", "."))
+
+        cleaned = clean_product({key: value})
+
+        if key.endswith("_url"):
+            url = cleaned[key]
+
+            if any(c.isspace() for c in url):
+                raise ValueError("Invalid URL")
+
+            _ = urlsplit(url).port
+
+        values[key] = cleaned[key]
+
+    if not all(
+        values.get(key)
+        for key in ("manufacturer", "product_name", "material")
+    ):
+        raise ValueError("Required material information missing")
+
+    # Also validate relationships across changed and
+    # unchanged numeric fields.
+    clean_product({
+        key: value
+        for key, value in values.items()
+        if key != "rgb_hex"
+    })
+
+    maker_id = product["manufacturer_id"]
+
+    manufacturer_changed = any(
+        before.get(key) != values.get(key)
+        for key in ("manufacturer", "manufacturer_url")
+    )
+
+    if manufacturer_changed:
+        if form.get("confirm_manufacturer") != "yes":
+            raise ValueError("Shared manufacturer change requires confirmation")
+
+        if any(
+            item["id"] != maker_id
+            and normalized(item["name"])
+            == normalized(values["manufacturer"])
+            for item in catalogue.list_manufacturers()
+        ):
+            raise ValueError("Manufacturer already exists")
+
+    # Do not silently merge two material identities.
+    for other in catalogue.list_products(
+        manufacturer_id=maker_id
+    ):
+        if other["id"] == product_id:
+            continue
+
+        if (
+            normalized(other["name"])
+            == normalized(values["product_name"])
+            and normalized(other["material_family"])
+            == normalized(values["material"])
+            and (other["article_number"] or "")
+            == (values.get("sku") or "")
+            and (other["color_name"] or "")
+            == (values.get("color") or "")
+        ):
+            raise ValueError("Material identity already exists")
+
+    if manufacturer_changed:
+        catalogue.update_manufacturer(
+            maker_id,
+            name=values["manufacturer"],
+            website=values.get("manufacturer_url"),
+        )
+
+    metadata_keys = (
+        "product_name", "material", "sku", "color", "rgb_hex"
+    )
+
+    if any(
+        before.get(key) != values.get(key)
+        for key in metadata_keys
+    ):
+        catalogue.update_product(
+            product_id,
+            name=values["product_name"],
+            material_family=values["material"],
+            article_number=values.get("sku"),
+            color_name=values.get("color"),
+            rgb_hex=values.get("rgb_hex"),
+        )
+
+    changed = [
+        key for key in sorted(MATERIAL_PROPERTY_FIELDS)
+        if before.get(key) != values.get(key)
+    ]
+
+    if changed:
+        cleared = [
+            key for key in changed
+            if key not in values
+        ]
+
+        properties = [
+            Property(key, values[key])
+            for key in changed
+            if key in values
+        ]
+
+        catalogue.add_source(
+            product_id,
+            "manual",
+            locator=MATERIAL_CORRECTION_LOCATOR,
+            evidence=json.dumps(
+                {"cleared": cleared},
+                sort_keys=True,
+            ),
+            properties=properties,
+        )
 
 
 def normalize_print_number(value):
@@ -1010,16 +1293,11 @@ def create_app(
                     None,
                 )
                 if old_product:
-                    submitted = {
-                        "manufacturer": makers.get(
-                            old_product["manufacturer_id"], ""
-                        ),
-                        "product_name": old_product["name"],
-                        "material": old_product["material_family"],
-                        "color": old_product["color_name"] or "",
-                        "sku": old_product["article_number"] or "",
-                        "rgb_hex": old_product["rgb_hex"] or "",
-                    }
+                    submitted = dict(
+                        material_view(
+                            service, old_product["id"]
+                        )["values"]
+                    )
             scanned_free = None
             roll = None
             slots = list_kobra_slots(connection)
@@ -1120,7 +1398,7 @@ def create_app(
             )
 
             if page_key not in (
-                "catalog", "new", "printers", "labels", "roll"
+                "catalog", "new", "printers", "labels", "roll", "material"
             ):
                 raise ValueError("Unknown page")
 
@@ -1130,7 +1408,9 @@ def create_app(
                 else None
             )
 
-            if roll:
+            if command == "material_edit":
+                page_key = "material"
+            elif roll:
                 page_key = "roll"
             elif (
                 scanned_free
@@ -1147,11 +1427,86 @@ def create_app(
             elif page_key == "roll":
                 page_key = "catalog"
 
+            material_detail = None
+            material_edit = False
+            material_values = {}
+            material_rolls = []
+
+            if page_key == "material":
+                material_id = (
+                    request.form.get("material_id", type=int)
+                    if command == "material_edit"
+                    else request.args.get("id", type=int)
+                )
+
+                if not material_id:
+                    raise ValueError("Material ID missing")
+
+                material_detail = material_view(
+                    service, material_id
+                )
+
+                material_values = dict(
+                    material_detail["values"]
+                )
+
+                material_edit = (
+                    command == "material_edit"
+                    or request.args.get("edit") == "1"
+                )
+
+                if (
+                    command == "material_edit"
+                    and request.form.get("revision")
+                    == material_detail["revision"]
+                ):
+                    for key in (
+                        TEXT_FIELDS | set(NUMBER_FIELDS) | {"rgb_hex"}
+                    ):
+                        if key in request.form:
+                            material_values[key] = request.form[key]
+
+                material_rolls = [
+                    item
+                    for item in service.list_rolls(
+                        include_archived=True
+                    )
+                    if item["product_id"] == material_id
+                ]
+
+            search_text = request.args.get("q", "").strip()[:200]
+            catalog_products = products
+
+            if page_key == "catalog" and search_text:
+                query = normalized(search_text)
+
+                catalog_products = [
+                    item for item in products
+                    if query in normalized(
+                        " ".join(
+                            str(item.get(key) or "")
+                            for key in (
+                                "manufacturer_name",
+                                "name",
+                                "material_family",
+                                "color_name",
+                                "article_number",
+                            )
+                        )
+                    )
+                ]
+
             return page(
                 "Filamentverwaltung",
                 render_template_string(
                     TEMPLATE,
                     page_key=page_key,
+                    material_detail=material_detail,
+                    material_edit=material_edit,
+                    material_values=material_values,
+                    material_rolls=material_rolls,
+                    catalog_products=catalog_products,
+                    search_text=search_text,
                     csrf=csrf(),
                     message=message,
                     products=products,
@@ -1594,6 +1949,28 @@ def create_app(
                         int(form["count"])
                     )
 
+                elif command == "material_edit":
+                    material_id = request.form.get(
+                        "material_id", type=int
+                    )
+
+                    if not material_id:
+                        abort(404)
+
+                    try:
+                        service.catalogue.get_product(material_id)
+                    except LookupError:
+                        abort(404)
+
+                    with registration_transaction(connection):
+                        update_material(
+                            service, form, material_id
+                        )
+
+                    result_url = (
+                        "./?page=material&id=" + str(material_id)
+                    )
+
                 elif command == "product":
                     with registration_transaction(connection):
                         product = resolve_product(service, form)
@@ -1857,6 +2234,14 @@ def create_app(
                     },
                 ), 400
 
+            if command == "material_edit":
+                return show(
+                    "Material konnte nicht gespeichert werden. "
+                    "Bitte Angaben, gemeinsame Herstellerdaten "
+                    "und zwischenzeitliche Änderungen prüfen. "
+                    "Es wurde keine Teiländerung gespeichert."
+                ), 400
+
             return show(
                 "Eingaben konnten nicht gespeichert "
                 "werden. Bitte Angaben pruefen."
@@ -1865,6 +2250,6 @@ def create_app(
     return app
 
 
-TEMPLATE = '\n<style>\n.panel { max-width: 760px; }\n.field { display:block; margin:9px 0; }\n.field input, .field select, .field textarea {\n width:100%; padding:10px; font-size:16px;\n border:1px solid #bbb; border-radius:6px;\n}\nbutton { margin:6px 0; }\ndetails { margin:14px 0; }\nsummary { cursor:pointer; font-weight:bold; }\n.roll-card { border-bottom:1px solid #ddd; padding:10px 0; }\nsmall { color:#555; }\n#photo-status { white-space:pre-wrap; }\n.danger { color:#9d2525; }\n</style>\n\n\n{% macro product_field(key) %}\n<label class="field">{{ labels[key] }}\n<input name="{{ key }}"\nvalue="{{ submitted.get(key, \'\') }}"\n{% if key in [\'manufacturer\',\'product_name\',\'material\'] %}\nrequired{% endif %}>\n</label>\n{% endmacro %}\n\n{% macro parameter_fields(current=None) %}\n{% set p = current.parameters if current else {} %}\n{% for name,key,title in [\n(\'nozzle_temp\',\'nozzle_temperature_c\',\'Düsentemperatur (°C)\'),\n(\'bed_temp\',\'bed_temperature_c\',\'Druckbett (°C)\'),\n(\'fan\',\'cooling_fan_percent\',\'Lüfterleistung (%)\'),\n(\'speed\',\'max_print_speed_mm_s\',\'Druckgeschwindigkeit (mm/s)\'),\n(\'flow_percent\',\'flow_percent\',\'Flow (%)\'),\n(\'retraction_mm\',\'retraction_mm\',\'Retraction (mm)\'),\n(\'pressure_advance\',\'pressure_advance\',\'Pressure Advance\'),\n(\'max_volumetric_flow_mm3_s\',\'max_volumetric_flow_mm3_s\',\'Maximaler Volumenstrom (mm³/s)\')\n] %}\n<label class="field">{{ title }}\n<input name="{{ name }}" inputmode="decimal"\nvalue="{{ submitted.get(name, p[key].value if key in p else \'\') }}">\n</label>\n{% endfor %}\n<label class="field">Art der Kalibrierung\n<select name="calibration_kind">\n{% for code,title in [\n(\'manual\',\'Manuelle Festlegung\'),\n(\'heat_tower\',\'Heat Tower\'),\n(\'flow\',\'Flow-Test\'),\n(\'retraction\',\'Retraction-Test\'),\n(\'pressure_advance\',\'Pressure Advance\'),\n(\'volumetric\',\'Maximaler Volumenstrom\')\n] %}\n<option value="{{ code }}"\n{% if submitted.get(\'calibration_kind\') == code %}selected{% endif %}>\n{{ title }}</option>\n{% endfor %}\n</select>\n</label>\n<label class="field">Datum des Kalibrierungsdrucks (optional)\n<input type="date" name="calibration_date"\nvalue="{{ submitted.get(\'calibration_date\',\'\') }}"></label>\n<label>\n<input type="checkbox" name="confirmed" value="yes"\n{% if submitted.get(\'confirmed\') == \'yes\' %}checked{% endif %}>\nIch bestätige die angegebenen Druckparameter.\n</label>\n{% endmacro %}\n\n{% macro calibration_help() %}\n<details>\n<summary>Kalibrierungsdrucke</summary>\n<p>Alle Kalibrierungen sind freiwillig. Bereits gedruckte\nTests können hier nachgetragen werden.</p>\n<details><summary>Heat Tower</summary>\n<p>Temperaturturm im Slicer vorbereiten, Temperaturbereich\ndes Materials verwenden, drucken und die beste Stufe\nvisuell auswählen. Ergebnis als Düsentemperatur eintragen.</p>\n</details>\n<details><summary>Flow-Test</summary>\n<p>Flow-Kalibrierung im Slicer durchführen und den besten\nMaterialfluss in Prozent eintragen.</p></details>\n<details><summary>Retraction-Test</summary>\n<p>Rückzugstest im Slicer durchführen. Den besten\nRückzugsabstand in Millimetern eintragen.</p></details>\n<details><summary>Pressure Advance</summary>\n<p>Nur bei unterstützter Firmware kalibrieren.\nDen ermittelten Wert eintragen.</p></details>\n<details><summary>Maximaler Volumenstrom</summary>\n<p>Volumenstromtest im Slicer durchführen und den\nermittelten geeigneten Wert in mm³/s eintragen.</p></details>\n<p>Automatische Druckübermittlung ist noch nicht verfügbar.</p>\n</details>\n{% endmacro %}\n\n<nav id="main-navigation" class="panel"\nstyle="display:flex;flex-wrap:wrap;gap:8px"\naria-label="Filamentverwaltung Navigation">\n{% for key,title in [\n(\'catalog\',\'Materialkatalog\'),\n(\'new\',\'Neue Rolle erfassen\'),\n(\'printers\',\'Drucker\'),\n(\'labels\',\'QR-Etiketten\')\n] %}\n<a href="./?page={{ key }}"\n{% if page_key == key or\n(key == \'catalog\' and page_key == \'roll\') %}\naria-current="page"\nstyle="font-weight:bold;text-decoration:underline"\n{% endif %}>{{ title }}</a>\n{% endfor %}\n</nav>\n<div id="fm-global-notices">\n{% if pending_slot %}\n<div class="notice" id="pending-slot">\n<strong>Einlegen: {{ pending_title }}</strong>\n<p>Jetzt Rollen-QR-Code mit derselben Smartphone-Kamera\nscannen und im selben Browser öffnen.\nDie Auswahl gilt zehn Minuten.</p>\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="cancel_slot">\n<button>Schachtauswahl abbrechen</button>\n</form>\n</div>\n{% endif %}\n{% if message %}\n<p class="notice">{{ message }}</p>\n{% endif %}\n</div>\n\n{% if page_key == \'catalog\' %}\n<section class="panel" id="material-catalog">\n<h1>Materialkatalog</h1>\n\n{% for item in products %}\n<div class="roll-card">\n<strong>{{ makers.get(item.manufacturer_id, \'\') }}\n{{ item.name }}</strong>\n<div>{{ item.material_family }} –\n{{ item.color_name or \'Farbe unbekannt\' }}</div>\n<a href="./?page=new&amp;product={{ item.id }}">\nNeue Rolle dieses Materials erfassen\n</a>\n</div>\n{% else %}\n<p>Noch keine Materialien erfasst.</p>\n{% endfor %}\n</section>\n\n<section class="panel" id="inventory">\n<h2>Rollenbestand</h2>\n\n<form method="get" action="./">\n<label class="field">Rollennummer direkt öffnen\n<input name="scan" placeholder="F0001" required>\n</label>\n<button>Rolle öffnen</button>\n</form>\n<a href="./">Rollenübersicht</a>\n\n\n<h2>Aktive Rollen ({{ rolls|length }})</h2>\n\n{% for item in rolls %}\n<div class="roll-card">\n<a href="./?roll={{ item.roll_number }}">\n<strong>{{ item.roll_number }}</strong>\n{{ item.manufacturer_name }}\n{{ item.product_name }}\n{{ item.color_name or \'\' }}\n</a>\n<div>Restbestand: {{ grams(item.remaining_weight_ug) }}</div>\n</div>\n{% else %}\n<p>Noch keine Rollen erfasst.</p>\n{% endfor %}\n\n<details id="archived-rolls">\n<summary>Archivierte Rollen ({{ archived|length }})</summary>\n{% for item in archived %}\n<p>\n<a href="./?roll={{ item.roll_number }}">\n{{ item.roll_number }} – {{ item.product_name }}\n</a>\n</p>\n{% endfor %}\n</details>\n</section>\n{% endif %}\n\n{% if roll and page_key == \'roll\' %}\n<section class="panel">\n<p><a href="./?page=catalog">Zurück zum Materialkatalog</a></p>\n<h2 id="roll-detail">{{ roll.roll_number }} – {{ roll.product_name }}</h2>\n<p>{{ roll.manufacturer_name }} / {{ roll.color_name or \'\' }}</p>\n<p>Status: {{ \'Aktiv\' if roll.status == \'active\' else \'Archiviert\' }}</p>\n<p>Restbestand: {{ grams(roll.remaining_weight_ug) }}</p>\n<p>Gesamtgewicht: {{ grams(roll.gross_weight_ug) }}</p>\n<p>Tara: {{ grams(roll.tare_weight_ug) }}</p>\n\n<a href="./labels?code={{ roll.roll_number }}">QR-Etikett nachdrucken</a>\n\n{% if roll.status == \'active\' %}\n\n{% macro hidden(action) %}\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="{{ action }}">\n<input type="hidden" name="roll_number" value="{{ roll.roll_number }}">\n{% endmacro %}\n\n<details open>\n<summary>Einlegeposition</summary>\n{% if slots %}\n<p>Aktuell:\n{{ slot_names.get(current_slot, \'Nicht eingelegt\') }}</p>\n<form method="post">\n{{ hidden(\'assign_slot\') }}\n<label class="field">Schacht auswählen\n<select name="slot_code">\n<option value="">Nicht eingelegt / ausbauen</option>\n{% for item in slots %}\n<option value="{{ item.code }}"\n{% if item.code == (pending_slot or current_slot) %}\nselected{% endif %}>\n{{ item.title }} -\n{{ item.roll_number or \'frei\' }}\n</option>\n{% endfor %}\n</select>\n</label>\n<label>\n<input type="checkbox" name="confirmed" value="yes" required>\nIch bestätige das Einlegen, Wechseln oder Ausbauen.\nEine bisherige Zuordnung wird dabei beendet.\n</label>\n<button>Zuordnung speichern</button>\n</form>\n{% else %}\n<p>Zuerst Kobra S1 und ACE-Schächte einrichten.</p>\n{% endif %}\n</details>\n\n<details>\n<summary>Restbestand korrigieren</summary>\n<form method="post">\n{{ hidden(\'correct\') }}\n<label class="field">Restbestand (g)\n<input name="remaining" inputmode="decimal" required></label>\n<label><input type="checkbox" name="estimated" value="yes">\nGeschätzt</label>\n<button>Speichern</button>\n</form>\n</details>\n\n<details>\n<summary>Rolle wiegen</summary>\n<form method="post">\n{{ hidden(\'weigh\') }}\n<label class="field">Gesamtgewicht (g)\n<input name="gross" inputmode="decimal" required></label>\n<label class="field">Tara (g)\n<input name="tare" inputmode="decimal"></label>\n<p>Die Wägung ändert den gebuchten Restbestand nicht automatisch.</p>\n<button>Wägung speichern</button>\n</form>\n</details>\n\n<details>\n<summary>Chargennummer und Notizen bearbeiten</summary>\n<form method="post">\n{{ hidden(\'metadata\') }}\n<label class="field">Charge\n<input name="batch_code" value="{{ roll.batch_code or \'\' }}"></label>\n<label class="field">Notizen\n<textarea name="notes">{{ roll.notes or \'\' }}</textarea></label>\n<button>Speichern</button>\n</form>\n</details>\n\n\n<details open>\n<summary>Druckparameter und Kalibrierung</summary>\n{% if nozzles %}\n<p>Drucker und Düse auswählen:</p>\n{% for nozzle in nozzles %}\n<p><a href="./?roll={{ roll.roll_number }}&printer_id={{ nozzle.printer_id }}&nozzle_id={{ nozzle.id }}#roll-detail">\n{{ nozzle.printer_name }} – {{ nozzle.name }}</a>\n{% if active_scope == (nozzle.printer_id|string + \':\' + nozzle.id|string) %}\n<strong> (ausgewählt)</strong>{% endif %}</p>\n{% endfor %}\n\n{% if profile %}\n<p>Bestätigter Parametersatz für diese Kombination.</p>\n{% if profile.calibration_date %}\n<p>Kalibrierungsdatum: {{ profile.calibration_date }}</p>\n{% endif %}\n{% else %}\n<p>Noch keine bestätigten Parameter für diese Kombination.</p>\n{% endif %}\n\n<form method="post">\n{{ hidden(\'calibration_result\') }}\n<input type="hidden" name="scope" value="{{ active_scope }}">\n{{ parameter_fields(profile) }}\n<button>Parameter / Ergebnis speichern</button>\n</form>\n\n{% for item in profiles if item.scope != active_scope %}\n<details>\n<summary>Vorschlag aus {{ item.title }} – nicht bestätigt für diesen Drucker</summary>\n{% for key,value in item.profile.parameters.items() %}\n<p>{{ key }}: {{ value.value }} {{ value.unit }}</p>\n{% endfor %}\n</details>\n{% endfor %}\n{% else %}\n<p>Zuerst Drucker und Düse unter Verwaltung anlegen.</p>\n{% endif %}\n\n{{ calibration_help() }}\n</details>\n\n<details>\n<summary class="danger">Rolle archivieren</summary>\n<form method="post">\n{{ hidden(\'archive\') }}\n<p>Archivierte Rollen gelten als verbraucht.\nEine Reaktivierung ist nicht möglich.</p>\n<label>\n<input type="checkbox" name="confirmed" value="yes" required>\nRolle endgültig archivieren\n</label>\n<button>Archivieren</button>\n</form>\n</details>\n{% endif %}\n</section>\n{% endif %}\n\n\n{% if page_key == \'new\' %}\n<section class="panel">\n<h2 id="new-roll">Neue Rolle erfassen</h2>\n\n{% if scanned_free %}\n<p class="notice">\nQR-Etikett {{ scanned_free }} ist frei.\nDie Rollennummer ist vorausgewählt.\n</p>\n{% endif %}\n<p>Bis zu vier Fotos derselben Rolle gemeinsam auswerten.</p>\n\n<label class="field">Kamera\n<input id="mv-camera" type="file" accept="image/*"\ncapture="environment"></label>\n\n<label class="field">Galerie\n<input id="mv-gallery" type="file" accept="image/*" multiple></label>\n\n<p id="photo-count">0 Fotos ausgewählt</p><div id="photo-previews" style="display:flex;flex-wrap:wrap;gap:8px"></div>\n\n<button type="button" id="photo-read">Etikett erkennen</button>\n<button type="button" id="photo-clear">Fotos entfernen</button>\n\n<p id="photo-status" role="status"></p>\n\n\n\n<form method="post" id="product-form">\n\n{% if field_errors %}\n<div id="registration-errors" role="alert"\n style="border:2px solid #b42318;border-radius:8px;\n padding:12px;background:#fff0ee;color:#8f1717">\n<strong>Die Rolle wurde nicht gespeichert.</strong>\n<p>Bitte folgende Angaben korrigieren:</p>\n<ul>\n{% for field,error in field_errors.items() %}\n<li data-error-field="{{ field }}">\n<strong>{{ labels.get(field, {\n\'remaining\':\'Restbestand\',\n\'gross\':\'Gesamtgewicht\',\n\'tare\':\'Tara\',\n\'roll_number\':\'Rollennummer\',\n\'scope\':\'Drucker und Düse\',\n\'confirmed\':\'Bestätigung\',\n\'nozzle_temp\':\'Düsentemperatur\',\n\'bed_temp\':\'Betttemperatur\',\n\'rgb_hex\':\'RGB-Farbe\',\n\'flow_percent\':\'Flow\',\n\'retraction_mm\':\'Retraction\',\n\'pressure_advance\':\'Pressure Advance\',\n\'max_volumetric_flow_mm3_s\':\'Volumenstrom\',\n\'fan\':\'Lüfterleistung\',\n\'speed\':\'Druckgeschwindigkeit\',\n\'calibration_kind\':\'Kalibrierungsart\',\n\'calibration_date\':\'Kalibrierungsdatum\',\n\'_form\':\'Speicherung\'\n}.get(field,field)) }}:</strong>\n{{ error }}\n</li>\n{% endfor %}\n</ul>\n<p>Die bereits eingegebenen Angaben bleiben erhalten.</p>\n</div>\n{% endif %}\n\n<div id="native-registration-error"\n role="alert" style="color:#b42318"></div>\n\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="register_unified">\n\n<label class="field">Rollennummer\n<select name="roll_number">\n<option value="">Neue Nummer automatisch vergeben</option>\n{% for item in free %}\n<option value="{{ item.roll_number }}"\n{% if item.roll_number == scanned_free %}selected{% endif %}>\n{{ item.roll_number }}\n</option>\n{% endfor %}\n</select>\n</label>\n\n<h3>Materialangaben</h3>\n\n{% for key in [\'manufacturer\',\'material\',\'product_name\',\'color\',\'material_variant\',\'diameter_mm\'] %}\n{{ product_field(key) }}\n{% endfor %}\n\n<details>\n<summary>Weitere Herstellerangaben</summary>\n{% for key in labels\nif key not in [\'manufacturer\',\'material\',\'product_name\',\'color\',\'material_variant\',\'diameter_mm\',\'net_weight_g\',\'empty_spool_weight_g\'] %}\n{{ product_field(key) }}\n{% endfor %}\n\n<label class="field">RGB-Farbe, optional (#RRGGBB)\n<input name="rgb_hex" value="{{ submitted.get(\'rgb_hex\',\'\') }}">\n</label>\n</details>\n\n<button type="button" id="research-button">\nFehlende Angaben recherchieren\n</button>\n<p id="research-status" role="status"></p>\n\n<p>Erkannte Daten bitte kontrollieren. Ein passendes\nvorhandenes Material wird automatisch wiederverwendet.</p>\n\n<details {% if submitted.get(\'scope\') %}open{% endif %}>\n<summary>Individuelle Druckparameter (optional)</summary>\n{% if nozzles %}\n<label class="field">Drucker und Düse\n<select name="scope">\n<option value="">Keine Parameter erfassen</option>\n{% for nozzle in nozzles %}\n{% set code = nozzle.printer_id|string + \':\' + nozzle.id|string %}\n<option value="{{ code }}"\n{% if submitted.get(\'scope\') == code %}selected{% endif %}>\n{{ nozzle.printer_name }} – {{ nozzle.name }}\n</option>\n{% endfor %}\n</select>\n</label>\n{{ parameter_fields() }}\n{% else %}\n<p>Nach dem Speichern der Rolle können Drucker und\nDüsen unter Verwaltung eingerichtet werden.</p>\n{% endif %}\n</details>\n\n{{ calibration_help() }}\n\n<h3>Zusätzliche Rollenangaben (optional)</h3>\n\n<label class="field">Charge\n<input name="batch_code" value="{{ submitted.get(\'batch_code\',\'\') }}">\n</label>\n\n<label class="field">Neugewicht (g)\n<input name="net_weight_g" inputmode="decimal"\nvalue="{{ submitted.get(\'net_weight_g\',\'\') }}">\n</label>\n\n<label class="field">Restbestand (g)\n<input name="remaining" inputmode="decimal"\nvalue="{{ submitted.get(\'remaining\',\'\') }}">\n</label>\n\n<label>\n<input type="checkbox" name="estimated" value="yes"\n{% if submitted.get(\'estimated\') == \'yes\' %}checked{% endif %}>\nRestbestand geschätzt\n</label>\n\n<details>\n<summary>Optionale Wägung</summary>\n<label class="field">Gewogenes Gesamtgewicht (g)\n<input name="gross" inputmode="decimal"\nvalue="{{ submitted.get(\'gross\',\'\') }}">\n</label>\n\n<label class="field">Tara dieser Rolle (g)\n<input name="tare" inputmode="decimal"\nvalue="{{ submitted.get(\'tare\',\'\') }}">\n</label>\n\n<label class="field">Tara laut Hersteller (g)\n<input name="empty_spool_weight_g" inputmode="decimal"\nvalue="{{ submitted.get(\'empty_spool_weight_g\',\'\') }}">\n</label>\n<p>Herstellerangaben zur Tara sind nicht automatisch\neine bestätigte Wägung dieser Rolle.</p>\n</details>\n\n<label class="field">Notizen\n<textarea name="notes">{{ submitted.get(\'notes\',\'\') }}</textarea>\n</label>\n\n<p>Alle Gewichte und Kalibrierungen sind freiwillig.</p>\n<button>Rolle speichern</button>\n</form>\n</section>\n{% endif %}\n\n{% if page_key == \'printers\' %}\n<section class="panel" id="printer-list">\n<h1>Drucker</h1>\n{% for printer in printers %}\n<div class="roll-card">\n<strong>{{ printer.name }}</strong>\n<div>{{ printer.manufacturer or \'\' }}\n{{ printer.model or \'\' }}</div>\n{% for nozzle in nozzles %}\n{% if nozzle.printer_id == printer.id %}\n<p>{{ nozzle.name }}</p>\n{% endif %}\n{% endfor %}\n</div>\n{% else %}\n<p>Noch keine Drucker eingerichtet.</p>\n{% endfor %}\n</section>\n<section class="panel">\n<h2 id="printer-slots">Druckerbelegung</h2>\n{% if slots %}\n{% for item in slots %}\n<p>\n<strong>{{ item.title }}</strong>:\n{% if item.roll_number %}\n<a href="./?roll={{ item.roll_number }}">\n{{ item.roll_number }}</a>\n{% else %}Frei{% endif %}\n<a href="./?slot={{ item.code }}">Einlegen</a>\n</p>\n{% endfor %}\n<a href="./labels?slots=1">Schacht-QR-Etiketten drucken</a>\n{% else %}\n<p>Kobra S1 und ACE 2 Pro sind noch nicht eingerichtet.</p>\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="setup_slots">\n<label>\n<input type="checkbox" name="confirmed" value="yes" required>\nKobra S1 mit vier ACE-Schächten und externer Rolle\nin der Filamentverwaltung einrichten.\n</label>\n<button>Schächte einrichten</button>\n</form>\n{% endif %}\n</section>\n{% endif %}\n\n{% if page_key == \'labels\' %}\n<section class="panel">\n<h1 id="qr-labels">QR-Etiketten</h1>\n<p>{{ free|length }} freie Etiketten</p>\n\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="reserve">\n\n<label class="field">Neue Etiketten\n<input type="number" name="count" min="1" max="1000"\nvalue="30" required></label>\n<button>Nummern reservieren</button>\n</form>\n\n<a href="./labels">Freie Etiketten drucken</a>\n<a href="./labels?export=1">Etikettennummern exportieren</a>\n\n<h2>Einzeletikett nachdrucken</h2>\n<form method="get" action="./labels">\n<label class="field">Rollennummer\n<input name="code" placeholder="F0001"\npattern="F[0-9]{4,19}" required>\n</label>\n<button>Etikett anzeigen</button>\n</form>\n\n<h2>Etikettenbereich drucken</h2>\n<form method="get" action="./labels" id="label-range-form">\n<label class="field">Von\n<input name="from" placeholder="F0001"\npattern="[Ff]?[0-9]{1,19}" required>\n</label>\n<label class="field">Bis einschließlich\n<input name="to" placeholder="F0012"\npattern="[Ff]?[0-9]{1,19}" required>\n</label>\n<p>Freie, zugeordnete und archivierte Nummern\nkönnen nachgedruckt werden.\nEs werden keine neuen Etiketten reserviert.</p>\n<button>Druckvorschau öffnen</button>\n</form>\n</section>\n\n\n{% endif %}\n\n{% if page_key == \'printers\' %}\n<section class="panel" id="administration">\n<h2>Drucker und Düsen verwalten</h2>\n\n<details>\n<summary>Drucker oder Düse hinzufügen</summary>\n\n\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="printer">\n\n<label class="field">Druckername\n<input name="name" required></label>\n\n<label class="field">Hersteller\n<input name="manufacturer"></label>\n\n<label class="field">Modell\n<input name="model"></label>\n\n<button>Drucker anlegen</button>\n</form>\n\n{% if printers %}\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="nozzle">\n\n<label class="field">Drucker\n<select name="printer_id">\n{% for item in printers %}\n<option value="{{ item.id }}">{{ item.name }}</option>\n{% endfor %}\n</select>\n</label>\n\n<label class="field">Düsenbezeichnung\n<input name="name" required></label>\n\n<label class="field">Durchmesser\n<select name="diameter_um">\n<option value="250">0,25 mm</option>\n<option value="400" selected>0,4 mm</option>\n<option value="600">0,6 mm</option>\n<option value="800">0,8 mm</option>\n</select>\n</label>\n\n<label class="field">Düsenmaterial\n<input name="nozzle_material"></label>\n\n<button>Düse anlegen</button>\n</form>\n{% endif %}\n</details>\n</section>\n{% endif %}\n\n{% if page_key == \'new\' %}\n<script>\n"use strict";\n\nconst csrf = {{ csrf|tojson }};\n\nconst form = document.getElementById("product-form");\n\nfunction openFieldParents(field) {\n let parent = field.parentElement;\n while (parent && parent !== form) {\n  if (parent.tagName === "DETAILS") parent.open = true;\n  parent = parent.parentElement;\n }\n}\n\nfunction showFieldError(field,message) {\n if (!field) return;\n\n openFieldParents(field);\n\n field.setAttribute("aria-invalid","true");\n field.style.outline = "2px solid #b42318";\n field.style.borderColor = "#b42318";\n\n const old = form.querySelectorAll(".fm-field-error");\n\n for (const item of old) {\n  if (item.dataset.field === field.name) item.remove();\n }\n\n const error = document.createElement("div");\n error.className = "fm-field-error";\n error.dataset.field = field.name;\n error.style.color = "#b42318";\n error.style.fontSize = "14px";\n error.style.margin = "4px 0 10px";\n error.textContent = message;\n error.id = "fm-error-" + field.name;\n field.setAttribute("aria-describedby",error.id);\n\n const label = field.closest("label");\n (label || field).insertAdjacentElement("afterend",error);\n\n field.addEventListener("input",function clearError() {\n  error.remove();\n  field.removeAttribute("aria-invalid");\n  field.removeAttribute("aria-describedby");\n  field.style.outline = "";\n  field.style.borderColor = "";\n },{once:true});\n}\n\nconst fieldErrors = {{ field_errors|tojson }};\nlet firstError = null;\n\nfor (const [name,message] of Object.entries(fieldErrors)) {\n const field = form.elements.namedItem(name);\n if (!field || !field.tagName) continue;\n\n showFieldError(field,message);\n\n if (!firstError) firstError = field;\n}\n\nif (firstError) {\n setTimeout(() => {\n  firstError.scrollIntoView({block:"center"});\n  firstError.focus({preventScroll:true});\n },120);\n} else if (Object.keys(fieldErrors).length) {\n const summary = document.getElementById("registration-errors");\n if (summary) summary.scrollIntoView({block:"center"});\n}\n\nlet nativeInvalidPending = false;\n\nform.addEventListener("invalid",event => {\n const field = event.target;\n\n openFieldParents(field);\n\n showFieldError(\n  field,\n  field.validity.valueMissing\n   ? "Bitte dieses Feld ausfüllen."\n   : "Bitte diese Eingabe prüfen."\n );\n\n if (!nativeInvalidPending) {\n  nativeInvalidPending = true;\n\n  const label = field.closest("label");\n\n  document.getElementById("native-registration-error").textContent =\n   "Bitte markierte Eingabe korrigieren: " +\n   (label ? label.textContent.trim() : field.name);\n\n  setTimeout(() => {\n   field.scrollIntoView({block:"center"});\n   field.focus({preventScroll:true});\n   nativeInvalidPending = false;\n  },100);\n }\n},true);\n\nconst photos = [];\nconst photoStatus = document.getElementById("photo-status");\nconst researchStatus = document.getElementById("research-status");\n\nconst numericFields = new Set([\n "diameter_mm","net_weight_g","density_g_cm3",\n "nozzle_min_c","nozzle_max_c","bed_min_c","bed_max_c",\n "drying_temp_c","drying_hours","empty_spool_weight_g",\n "max_print_speed_mm_s","cooling_fan_percent"\n]);\n\nfunction refreshPhotoPreviews() {\n const container = document.getElementById("photo-previews");\n container.replaceChildren();\n\n photos.forEach((file,index) => {\n  const box = document.createElement("div");\n  const img = document.createElement("img");\n  const url = URL.createObjectURL(file);\n  img.src = url;\n  img.style.width = "80px";\n  img.style.height = "80px";\n  img.style.objectFit = "cover";\n  img.onload = img.onerror = () => URL.revokeObjectURL(url);\n  const remove = document.createElement("button");\n  remove.type = "button";\n  remove.textContent = "Entfernen";\n  remove.onclick = () => {\n   photos.splice(index,1);\n   refreshPhotoPreviews();\n  };\n  box.append(img,remove);\n  container.append(box);\n });\n\n document.getElementById("photo-count").textContent =\n  photos.length + " von 4 Fotos ausgewählt";\n}\n\nfunction addPhotos(input) {\n for (const file of input.files) {\n  if (photos.length >= 4) break;\n  if (file.type.startsWith("image/")) photos.push(file);\n }\n input.value = "";\n refreshPhotoPreviews();\n}\n\nfor (const id of ["mv-camera", "mv-gallery"]) {\n const input = document.getElementById(id);\n input.addEventListener("change", () => addPhotos(input));\n}\n\ndocument.getElementById("photo-clear").onclick = () => {\n photos.length = 0;\n refreshPhotoPreviews();\n photoStatus.textContent = "";\n};\n\nasync function preparePhoto(file) {\n const url = URL.createObjectURL(file);\n try {\n  const img = new Image();\n  img.src = url;\n  await img.decode();\n\n  const scale = Math.min(\n   1, 1500 / Math.max(img.width, img.height)\n  );\n\n  const canvas = document.createElement("canvas");\n  canvas.width = Math.max(1, Math.round(img.width * scale));\n  canvas.height = Math.max(1, Math.round(img.height * scale));\n\n  canvas.getContext("2d").drawImage(\n   img, 0, 0, canvas.width, canvas.height\n  );\n\n  return canvas.toDataURL("image/jpeg", 0.82).split(",")[1];\n } finally {\n  URL.revokeObjectURL(url);\n }\n}\n\nasync function postJson(path, data) {\n const response = await fetch(path, {\n  method:"POST",\n  headers:{\n   "Content-Type":"application/json",\n   "X-Filament-CSRF":csrf\n  },\n  body:JSON.stringify(data)\n });\n\n const body = await response.json();\n\n if (path === "./research") {\n  return {\n   ok: response.ok,\n   result: body.result || {},\n   error: body.error || "",\n   code: body.code || "",\n   field_errors: body.field_errors || {}\n  };\n }\n\n if (!response.ok) {\n  throw new Error(body.error || "Anfrage fehlgeschlagen");\n }\n\n return body.result;\n}\n\nfunction applyValue(name, value) {\n const field = form.elements.namedItem(name);\n\n if (\n  field && !field.value &&\n  value !== null && value !== undefined\n ) {\n  field.value = String(value);\n }\n}\n\ndocument.getElementById("photo-read").onclick = async function() {\n if (!photos.length) {\n  photoStatus.textContent = "Bitte Fotos auswählen.";\n  return;\n }\n\n this.disabled = true;\n photoStatus.textContent = "Etikett wird ausgewertet ...";\n\n try {\n  const images = await Promise.all(\n   photos.map(preparePhoto)\n  );\n\n  const result = await postJson("./photo", {images});\n\n  for (const [name,value] of Object.entries(result)) {\n   applyValue(name,value);\n  }\n\n  photoStatus.textContent =\n   "Erkennung abgeschlossen. Angaben bitte prüfen.";\n\n } catch(error) {\n  photoStatus.textContent = error.message;\n } finally {\n  this.disabled = false;\n }\n};\n\ndocument.getElementById("research-button").onclick = async function() {\n this.disabled = true;\n researchStatus.textContent = "Recherche läuft ...";\n\n try {\n  const data = {};\n\n  for (const [name,value] of new FormData(form)) {\n   if (!Object.keys({{ labels|tojson }}).includes(name)) continue;\n   if (!value.trim()) continue;\n\n   data[name] = value.trim();\n  }\n\n  const response = await postJson("./research", data);\n  const result = response.result;\n  const lines = [];\n  let first = null;\n\n  for (const [name,message] of Object.entries(response.field_errors)) {\n   const field = form.elements.namedItem(name);\n\n   if (field && field.tagName) {\n    showFieldError(field,message);\n    if (!first) first = field;\n   }\n\n   const labels = {{ labels|tojson }};\n   lines.push((labels[name] || name) + ": " + message);\n  }\n\n  if (first) {\n   setTimeout(() => {\n    first.scrollIntoView({block:"center"});\n    first.focus({preventScroll:true});\n   },120);\n  }\n\n  if (!response.ok) {\n   researchStatus.textContent =\n    [response.error, response.code, ...lines]\n      .filter(Boolean).join(" | ");\n   return;\n  }\n\n  if (lines.length) {\n   lines.unshift(\n    "Recherche mit gültigen Angaben durchgeführt."\n   );\n  }\n\n  for (const [name,item] of Object.entries(result)) {\n   applyValue(name,item.value);\n   lines.push(name + ": " + item.value +\n    " – " + (item.source_url || ""));\n  }\n\n  researchStatus.textContent =\n   lines.join(" | ") || "Keine weiteren Angaben gefunden.";\n\n } catch(error) {\n  researchStatus.textContent = error.message;\n } finally {\n  this.disabled = false;\n }\n};\n</script>\n{% endif %}\n\n<script>\n"use strict";\n\n// HA frontend and ingress iframe share the HA origin.\n// Transfer only validated QR identifiers, never auth information.\nfunction filamentReadParentQR() {\n    try {\n        if (window.parent === window) return;\n\n        if (window.parent.location.origin !== location.origin) return;\n\n        const outer = new URL(window.parent.location.href);\n        const roll = outer.searchParams.get("fm_roll");\n        const slot = outer.searchParams.get("fm_slot");\n\n        if (!roll && !slot) return;\n        if (roll && slot) return;\n\n        if (roll && !/^F[0-9]{4,19}$/.test(roll)) return;\n        if (slot && !/^(ACE[1-4]|EXT)$/.test(slot)) return;\n\n        const inner = new URL("./", location.href);\n\n        if (roll) inner.searchParams.set("scan", roll);\n        if (slot) inner.searchParams.set("slot", slot);\n\n        outer.searchParams.delete("fm_roll");\n        outer.searchParams.delete("fm_slot");\n\n        window.parent.history.replaceState(\n            window.parent.history.state, "", outer.href\n        );\n\n        location.replace(inner.href);\n    } catch (_) {\n        // Never bypass HA authentication on a bridge failure.\n    }\n}\n\nwindow.addEventListener("pageshow", filamentReadParentQR);\nwindow.addEventListener("focus", filamentReadParentQR);\nwindow.addEventListener("message", function(event) {\n    if (\n        event.source === window.parent &&\n        event.origin === location.origin\n    ) {\n        filamentReadParentQR();\n    }\n});\n\nif (window.parent !== window) {\n    window.parent.postMessage(\n        {type: "home-assistant/subscribe-properties"},\n        location.origin\n    );\n}\n\nfilamentReadParentQR();\n\nconst scanParams = new URL(location.href).searchParams;\nif (scanParams.has("scan")) {\n    const target = document.getElementById("roll-detail") ||\n                   document.getElementById("new-roll");\n    if (target) target.scrollIntoView();\n}\n</script>\n'
+TEMPLATE = '\n<style>\n.panel { max-width: 760px; }\n.field { display:block; margin:9px 0; }\n.field input, .field select, .field textarea {\n width:100%; padding:10px; font-size:16px;\n border:1px solid #bbb; border-radius:6px;\n}\nbutton { margin:6px 0; }\ndetails { margin:14px 0; }\nsummary { cursor:pointer; font-weight:bold; }\n.roll-card { border-bottom:1px solid #ddd; padding:10px 0; }\nsmall { color:#555; }\n#photo-status { white-space:pre-wrap; }\n.danger { color:#9d2525; }\n</style>\n\n\n{% macro product_field(key) %}\n<label class="field">{{ labels[key] }}\n<input name="{{ key }}"\nvalue="{{ submitted.get(key, \'\') }}"\n{% if key in [\'manufacturer\',\'product_name\',\'material\'] %}\nrequired{% endif %}>\n</label>\n{% endmacro %}\n\n{% macro parameter_fields(current=None) %}\n{% set p = current.parameters if current else {} %}\n{% for name,key,title in [\n(\'nozzle_temp\',\'nozzle_temperature_c\',\'Düsentemperatur (°C)\'),\n(\'bed_temp\',\'bed_temperature_c\',\'Druckbett (°C)\'),\n(\'fan\',\'cooling_fan_percent\',\'Lüfterleistung (%)\'),\n(\'speed\',\'max_print_speed_mm_s\',\'Druckgeschwindigkeit (mm/s)\'),\n(\'flow_percent\',\'flow_percent\',\'Flow (%)\'),\n(\'retraction_mm\',\'retraction_mm\',\'Retraction (mm)\'),\n(\'pressure_advance\',\'pressure_advance\',\'Pressure Advance\'),\n(\'max_volumetric_flow_mm3_s\',\'max_volumetric_flow_mm3_s\',\'Maximaler Volumenstrom (mm³/s)\')\n] %}\n<label class="field">{{ title }}\n<input name="{{ name }}" inputmode="decimal"\nvalue="{{ submitted.get(name, p[key].value if key in p else \'\') }}">\n</label>\n{% endfor %}\n<label class="field">Art der Kalibrierung\n<select name="calibration_kind">\n{% for code,title in [\n(\'manual\',\'Manuelle Festlegung\'),\n(\'heat_tower\',\'Heat Tower\'),\n(\'flow\',\'Flow-Test\'),\n(\'retraction\',\'Retraction-Test\'),\n(\'pressure_advance\',\'Pressure Advance\'),\n(\'volumetric\',\'Maximaler Volumenstrom\')\n] %}\n<option value="{{ code }}"\n{% if submitted.get(\'calibration_kind\') == code %}selected{% endif %}>\n{{ title }}</option>\n{% endfor %}\n</select>\n</label>\n<label class="field">Datum des Kalibrierungsdrucks (optional)\n<input type="date" name="calibration_date"\nvalue="{{ submitted.get(\'calibration_date\',\'\') }}"></label>\n<label>\n<input type="checkbox" name="confirmed" value="yes"\n{% if submitted.get(\'confirmed\') == \'yes\' %}checked{% endif %}>\nIch bestätige die angegebenen Druckparameter.\n</label>\n{% endmacro %}\n\n{% macro calibration_help() %}\n<details>\n<summary>Kalibrierungsdrucke</summary>\n<p>Alle Kalibrierungen sind freiwillig. Bereits gedruckte\nTests können hier nachgetragen werden.</p>\n<details><summary>Heat Tower</summary>\n<p>Temperaturturm im Slicer vorbereiten, Temperaturbereich\ndes Materials verwenden, drucken und die beste Stufe\nvisuell auswählen. Ergebnis als Düsentemperatur eintragen.</p>\n</details>\n<details><summary>Flow-Test</summary>\n<p>Flow-Kalibrierung im Slicer durchführen und den besten\nMaterialfluss in Prozent eintragen.</p></details>\n<details><summary>Retraction-Test</summary>\n<p>Rückzugstest im Slicer durchführen. Den besten\nRückzugsabstand in Millimetern eintragen.</p></details>\n<details><summary>Pressure Advance</summary>\n<p>Nur bei unterstützter Firmware kalibrieren.\nDen ermittelten Wert eintragen.</p></details>\n<details><summary>Maximaler Volumenstrom</summary>\n<p>Volumenstromtest im Slicer durchführen und den\nermittelten geeigneten Wert in mm³/s eintragen.</p></details>\n<p>Automatische Druckübermittlung ist noch nicht verfügbar.</p>\n</details>\n{% endmacro %}\n\n<nav id="main-navigation" class="panel"\nstyle="display:flex;flex-wrap:wrap;gap:8px"\naria-label="Filamentverwaltung Navigation">\n{% for key,title in [\n(\'catalog\',\'Materialkatalog\'),\n(\'new\',\'Neue Rolle erfassen\'),\n(\'printers\',\'Drucker\'),\n(\'labels\',\'QR-Etiketten\')\n] %}\n<a href="./?page={{ key }}"\n{% if page_key == key or\n(key == \'catalog\' and page_key in [\'roll\',\'material\']) %}\naria-current="page"\nstyle="font-weight:bold;text-decoration:underline"\n{% endif %}>{{ title }}</a>\n{% endfor %}\n</nav>\n<div id="fm-global-notices">\n{% if pending_slot %}\n<div class="notice" id="pending-slot">\n<strong>Einlegen: {{ pending_title }}</strong>\n<p>Jetzt Rollen-QR-Code mit derselben Smartphone-Kamera\nscannen und im selben Browser öffnen.\nDie Auswahl gilt zehn Minuten.</p>\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="cancel_slot">\n<button>Schachtauswahl abbrechen</button>\n</form>\n</div>\n{% endif %}\n{% if message %}\n<p class="notice">{{ message }}</p>\n{% endif %}\n</div>\n\n{% if page_key == \'catalog\' %}\n<section class="panel" id="material-catalog">\n<h1>Materialkatalog</h1>\n\n<form method="get" action="./">\n<input type="hidden" name="page" value="catalog">\n<label class="field">Material suchen\n<input name="q" value="{{ search_text }}"\nplaceholder="Hersteller, Material, Farbe oder Artikelnummer">\n</label>\n<button>Suchen</button>\n{% if search_text %}\n<a href="./?page=catalog">Suche zurücksetzen</a>\n{% endif %}\n</form>\n\n{% for item in catalog_products %}\n<div class="roll-card">\n<a href="./?page=material&amp;id={{ item.id }}"\nstyle="display:block">\n<strong>{{ makers.get(item.manufacturer_id, \'\') }}\n{{ item.name }}</strong>\n<div>{{ item.material_family }} –\n{{ item.color_name or \'Farbe unbekannt\' }}</div>\n{% if item.rgb_hex %}\n<span style="display:inline-block;width:18px;height:18px;\nborder:1px solid #888;border-radius:50%;\nbackground:{{ item.rgb_hex }}"></span>\n{% endif %}\n<div>\n{{ rolls|selectattr(\'product_id\',\'equalto\',item.id)|list|length }}\naktive Rollen\n</div>\n</a>\n<a href="./?page=new&amp;product={{ item.id }}">\nNeue Rolle dieses Materials erfassen\n</a>\n</div>\n{% else %}\n<p>{% if search_text %}\nKeine passenden Materialien gefunden.\n{% else %}\nNoch keine Materialien erfasst.\n{% endif %}</p>\n{% endfor %}\n</section>\n\n<section class="panel" id="inventory">\n<h2>Rollenbestand</h2>\n\n<form method="get" action="./">\n<label class="field">Rollennummer direkt öffnen\n<input name="scan" placeholder="F0001" required>\n</label>\n<button>Rolle öffnen</button>\n</form>\n<a href="./">Rollenübersicht</a>\n\n\n<h2>Aktive Rollen ({{ rolls|length }})</h2>\n\n{% for item in rolls %}\n<div class="roll-card">\n<a href="./?roll={{ item.roll_number }}">\n<strong>{{ item.roll_number }}</strong>\n{{ item.manufacturer_name }}\n{{ item.product_name }}\n{{ item.color_name or \'\' }}\n</a>\n<div>Restbestand: {{ grams(item.remaining_weight_ug) }}</div>\n</div>\n{% else %}\n<p>Noch keine Rollen erfasst.</p>\n{% endfor %}\n\n<details id="archived-rolls">\n<summary>Archivierte Rollen ({{ archived|length }})</summary>\n{% for item in archived %}\n<p>\n<a href="./?roll={{ item.roll_number }}">\n{{ item.roll_number }} – {{ item.product_name }}\n</a>\n</p>\n{% endfor %}\n</details>\n</section>\n{% endif %}\n\n\n{% if page_key == \'material\' and material_detail %}\n<section class="panel" id="material-detail">\n<p><a href="./?page=catalog">Zurück zum Materialkatalog</a></p>\n\n<h1>{{ material_detail.product.manufacturer_name }}\n{{ material_detail.product.name }}</h1>\n\n{% if material_edit %}\n\n<h2>Material bearbeiten</h2>\n\n<form method="post" id="material-edit-form">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="material_edit">\n<input type="hidden" name="material_id"\nvalue="{{ material_detail.product.id }}">\n<input type="hidden" name="revision"\nvalue="{{ material_detail.revision }}">\n\n{% for key,title in labels.items() %}\n<label class="field">{{ title }}\n<input name="{{ key }}"\nvalue="{{ material_values.get(key,\'\') }}"\n{% if key in [\'manufacturer\',\'product_name\',\'material\'] %}\nrequired{% endif %}>\n</label>\n{% if key in material_detail.conflicts %}\n<p class="notice">Widersprüchliche Quellen.\nBitte den zutreffenden Wert ausdrücklich eingeben.</p>\n{% endif %}\n{% endfor %}\n\n<label class="field">RGB-Farbe (#RRGGBB)\n<input name="rgb_hex" value="{{ material_values.get(\'rgb_hex\',\'\') }}">\n</label>\n\n<label>\n<input type="checkbox" name="confirm_manufacturer" value="yes">\nFalls Herstellername oder Herstellerseite geändert wurden:\nÄnderung für alle Materialien dieses Herstellers bestätigen.\n</label>\n\n<p>Leere freiwillige Felder bleiben unbekannt.\nFrühere Quellen bleiben als Nachweise erhalten.</p>\n\n<button>Speichern</button>\n<a href="./?page=material&amp;id={{ material_detail.product.id }}">\nAbbrechen\n</a>\n</form>\n\n{% else %}\n\n<p>\n<a id="material-edit-button"\nhref="./?page=material&amp;id={{ material_detail.product.id }}&amp;edit=1">\nBearbeiten\n</a>\n</p>\n\n<h2>Materialangaben</h2>\n\n{% for key,title in labels.items() %}\n<div style="padding:6px 0;border-bottom:1px solid #8884">\n<strong>{{ title }}</strong><br>\n{% if key in material_detail.conflicts %}\nWidersprüchliche Angaben – bitte prüfen\n{% elif key in material_values %}\n{% if key in [\'manufacturer_url\',\'datasheet_url\'] %}\n{{ material_values[key] }}\n{% else %}\n{{ material_values[key] }}\n{% endif %}\n{% else %}\nNicht angegeben\n{% endif %}\n</div>\n{% endfor %}\n\n<div style="padding:6px 0">\n<strong>RGB-Farbe</strong><br>\n{{ material_values.get(\'rgb_hex\',\'Nicht angegeben\') }}\n</div>\n\n<details>\n<summary>Quellen und frühere Angaben</summary>\n{% for item in material_detail.properties %}\n<p>\n{{ labels.get(item.property_key,item.property_key) }}:\n{% if item.number_value is not none %}\n{{ item.number_value }}\n{% else %}\n{{ item.text_value }}\n{% endif %}\n{{ item.unit or \'\' }}\n({{ item.source_kind }})\n{% if item.locator %}\n<br>{{ item.locator }}\n{% endif %}\n</p>\n{% else %}\n<p>Keine zusätzlichen Quellen gespeichert.</p>\n{% endfor %}\n</details>\n\n{% endif %}\n</section>\n\n<section class="panel" id="material-rolls">\n<h2>Zugehörige Rollen</h2>\n\n{% for item in material_rolls %}\n<div class="roll-card">\n<a href="./?roll={{ item.roll_number }}">\n<strong>{{ item.roll_number }}</strong>\n</a>\n<div>\n{{ \'Aktiv\' if item.status == \'active\' else \'Archiviert\' }}\n– {{ grams(item.remaining_weight_ug) }}\n</div>\n</div>\n{% else %}\n<p>Keine Rollen vorhanden.</p>\n{% endfor %}\n\n<a href="./?page=new&amp;product={{ material_detail.product.id }}">\nWeitere Rolle dieses Materials erfassen\n</a>\n</section>\n{% endif %}\n\n{% if roll and page_key == \'roll\' %}\n<section class="panel">\n<p><a href="./?page=catalog">Zurück zum Materialkatalog</a></p>\n<h2 id="roll-detail">{{ roll.roll_number }} – {{ roll.product_name }}</h2>\n<p>{{ roll.manufacturer_name }} / {{ roll.color_name or \'\' }}</p>\n<p>Status: {{ \'Aktiv\' if roll.status == \'active\' else \'Archiviert\' }}</p>\n<p>Restbestand: {{ grams(roll.remaining_weight_ug) }}</p>\n<p>Gesamtgewicht: {{ grams(roll.gross_weight_ug) }}</p>\n<p>Tara: {{ grams(roll.tare_weight_ug) }}</p>\n\n<a href="./labels?code={{ roll.roll_number }}">QR-Etikett nachdrucken</a>\n\n{% if roll.status == \'active\' %}\n\n{% macro hidden(action) %}\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="{{ action }}">\n<input type="hidden" name="roll_number" value="{{ roll.roll_number }}">\n{% endmacro %}\n\n<details open>\n<summary>Einlegeposition</summary>\n{% if slots %}\n<p>Aktuell:\n{{ slot_names.get(current_slot, \'Nicht eingelegt\') }}</p>\n<form method="post">\n{{ hidden(\'assign_slot\') }}\n<label class="field">Schacht auswählen\n<select name="slot_code">\n<option value="">Nicht eingelegt / ausbauen</option>\n{% for item in slots %}\n<option value="{{ item.code }}"\n{% if item.code == (pending_slot or current_slot) %}\nselected{% endif %}>\n{{ item.title }} -\n{{ item.roll_number or \'frei\' }}\n</option>\n{% endfor %}\n</select>\n</label>\n<label>\n<input type="checkbox" name="confirmed" value="yes" required>\nIch bestätige das Einlegen, Wechseln oder Ausbauen.\nEine bisherige Zuordnung wird dabei beendet.\n</label>\n<button>Zuordnung speichern</button>\n</form>\n{% else %}\n<p>Zuerst Kobra S1 und ACE-Schächte einrichten.</p>\n{% endif %}\n</details>\n\n<details>\n<summary>Restbestand korrigieren</summary>\n<form method="post">\n{{ hidden(\'correct\') }}\n<label class="field">Restbestand (g)\n<input name="remaining" inputmode="decimal" required></label>\n<label><input type="checkbox" name="estimated" value="yes">\nGeschätzt</label>\n<button>Speichern</button>\n</form>\n</details>\n\n<details>\n<summary>Rolle wiegen</summary>\n<form method="post">\n{{ hidden(\'weigh\') }}\n<label class="field">Gesamtgewicht (g)\n<input name="gross" inputmode="decimal" required></label>\n<label class="field">Tara (g)\n<input name="tare" inputmode="decimal"></label>\n<p>Die Wägung ändert den gebuchten Restbestand nicht automatisch.</p>\n<button>Wägung speichern</button>\n</form>\n</details>\n\n<details>\n<summary>Chargennummer und Notizen bearbeiten</summary>\n<form method="post">\n{{ hidden(\'metadata\') }}\n<label class="field">Charge\n<input name="batch_code" value="{{ roll.batch_code or \'\' }}"></label>\n<label class="field">Notizen\n<textarea name="notes">{{ roll.notes or \'\' }}</textarea></label>\n<button>Speichern</button>\n</form>\n</details>\n\n\n<details open>\n<summary>Druckparameter und Kalibrierung</summary>\n{% if nozzles %}\n<p>Drucker und Düse auswählen:</p>\n{% for nozzle in nozzles %}\n<p><a href="./?roll={{ roll.roll_number }}&printer_id={{ nozzle.printer_id }}&nozzle_id={{ nozzle.id }}#roll-detail">\n{{ nozzle.printer_name }} – {{ nozzle.name }}</a>\n{% if active_scope == (nozzle.printer_id|string + \':\' + nozzle.id|string) %}\n<strong> (ausgewählt)</strong>{% endif %}</p>\n{% endfor %}\n\n{% if profile %}\n<p>Bestätigter Parametersatz für diese Kombination.</p>\n{% if profile.calibration_date %}\n<p>Kalibrierungsdatum: {{ profile.calibration_date }}</p>\n{% endif %}\n{% else %}\n<p>Noch keine bestätigten Parameter für diese Kombination.</p>\n{% endif %}\n\n<form method="post">\n{{ hidden(\'calibration_result\') }}\n<input type="hidden" name="scope" value="{{ active_scope }}">\n{{ parameter_fields(profile) }}\n<button>Parameter / Ergebnis speichern</button>\n</form>\n\n{% for item in profiles if item.scope != active_scope %}\n<details>\n<summary>Vorschlag aus {{ item.title }} – nicht bestätigt für diesen Drucker</summary>\n{% for key,value in item.profile.parameters.items() %}\n<p>{{ key }}: {{ value.value }} {{ value.unit }}</p>\n{% endfor %}\n</details>\n{% endfor %}\n{% else %}\n<p>Zuerst Drucker und Düse unter Verwaltung anlegen.</p>\n{% endif %}\n\n{{ calibration_help() }}\n</details>\n\n<details>\n<summary class="danger">Rolle archivieren</summary>\n<form method="post">\n{{ hidden(\'archive\') }}\n<p>Archivierte Rollen gelten als verbraucht.\nEine Reaktivierung ist nicht möglich.</p>\n<label>\n<input type="checkbox" name="confirmed" value="yes" required>\nRolle endgültig archivieren\n</label>\n<button>Archivieren</button>\n</form>\n</details>\n{% endif %}\n</section>\n{% endif %}\n\n\n{% if page_key == \'new\' %}\n<section class="panel">\n<h2 id="new-roll">Neue Rolle erfassen</h2>\n\n{% if scanned_free %}\n<p class="notice">\nQR-Etikett {{ scanned_free }} ist frei.\nDie Rollennummer ist vorausgewählt.\n</p>\n{% endif %}\n<p>Bis zu vier Fotos derselben Rolle gemeinsam auswerten.</p>\n\n<label class="field">Kamera\n<input id="mv-camera" type="file" accept="image/*"\ncapture="environment"></label>\n\n<label class="field">Galerie\n<input id="mv-gallery" type="file" accept="image/*" multiple></label>\n\n<p id="photo-count">0 Fotos ausgewählt</p><div id="photo-previews" style="display:flex;flex-wrap:wrap;gap:8px"></div>\n\n<button type="button" id="photo-read">Etikett erkennen</button>\n<button type="button" id="photo-clear">Fotos entfernen</button>\n\n<p id="photo-status" role="status"></p>\n\n\n\n<form method="post" id="product-form">\n\n{% if field_errors %}\n<div id="registration-errors" role="alert"\n style="border:2px solid #b42318;border-radius:8px;\n padding:12px;background:#fff0ee;color:#8f1717">\n<strong>Die Rolle wurde nicht gespeichert.</strong>\n<p>Bitte folgende Angaben korrigieren:</p>\n<ul>\n{% for field,error in field_errors.items() %}\n<li data-error-field="{{ field }}">\n<strong>{{ labels.get(field, {\n\'remaining\':\'Restbestand\',\n\'gross\':\'Gesamtgewicht\',\n\'tare\':\'Tara\',\n\'roll_number\':\'Rollennummer\',\n\'scope\':\'Drucker und Düse\',\n\'confirmed\':\'Bestätigung\',\n\'nozzle_temp\':\'Düsentemperatur\',\n\'bed_temp\':\'Betttemperatur\',\n\'rgb_hex\':\'RGB-Farbe\',\n\'flow_percent\':\'Flow\',\n\'retraction_mm\':\'Retraction\',\n\'pressure_advance\':\'Pressure Advance\',\n\'max_volumetric_flow_mm3_s\':\'Volumenstrom\',\n\'fan\':\'Lüfterleistung\',\n\'speed\':\'Druckgeschwindigkeit\',\n\'calibration_kind\':\'Kalibrierungsart\',\n\'calibration_date\':\'Kalibrierungsdatum\',\n\'_form\':\'Speicherung\'\n}.get(field,field)) }}:</strong>\n{{ error }}\n</li>\n{% endfor %}\n</ul>\n<p>Die bereits eingegebenen Angaben bleiben erhalten.</p>\n</div>\n{% endif %}\n\n<div id="native-registration-error"\n role="alert" style="color:#b42318"></div>\n\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="register_unified">\n\n<label class="field">Rollennummer\n<select name="roll_number">\n<option value="">Neue Nummer automatisch vergeben</option>\n{% for item in free %}\n<option value="{{ item.roll_number }}"\n{% if item.roll_number == scanned_free %}selected{% endif %}>\n{{ item.roll_number }}\n</option>\n{% endfor %}\n</select>\n</label>\n\n<h3>Materialangaben</h3>\n\n{% for key in [\'manufacturer\',\'material\',\'product_name\',\'color\',\'material_variant\',\'diameter_mm\'] %}\n{{ product_field(key) }}\n{% endfor %}\n\n<details>\n<summary>Weitere Herstellerangaben</summary>\n{% for key in labels\nif key not in [\'manufacturer\',\'material\',\'product_name\',\'color\',\'material_variant\',\'diameter_mm\',\'net_weight_g\',\'empty_spool_weight_g\'] %}\n{{ product_field(key) }}\n{% endfor %}\n\n<label class="field">RGB-Farbe, optional (#RRGGBB)\n<input name="rgb_hex" value="{{ submitted.get(\'rgb_hex\',\'\') }}">\n</label>\n</details>\n\n<button type="button" id="research-button">\nFehlende Angaben recherchieren\n</button>\n<p id="research-status" role="status"></p>\n\n<p>Erkannte Daten bitte kontrollieren. Ein passendes\nvorhandenes Material wird automatisch wiederverwendet.</p>\n\n<details {% if submitted.get(\'scope\') %}open{% endif %}>\n<summary>Individuelle Druckparameter (optional)</summary>\n{% if nozzles %}\n<label class="field">Drucker und Düse\n<select name="scope">\n<option value="">Keine Parameter erfassen</option>\n{% for nozzle in nozzles %}\n{% set code = nozzle.printer_id|string + \':\' + nozzle.id|string %}\n<option value="{{ code }}"\n{% if submitted.get(\'scope\') == code %}selected{% endif %}>\n{{ nozzle.printer_name }} – {{ nozzle.name }}\n</option>\n{% endfor %}\n</select>\n</label>\n{{ parameter_fields() }}\n{% else %}\n<p>Nach dem Speichern der Rolle können Drucker und\nDüsen unter Verwaltung eingerichtet werden.</p>\n{% endif %}\n</details>\n\n{{ calibration_help() }}\n\n<h3>Zusätzliche Rollenangaben (optional)</h3>\n\n<label class="field">Charge\n<input name="batch_code" value="{{ submitted.get(\'batch_code\',\'\') }}">\n</label>\n\n<label class="field">Neugewicht (g)\n<input name="net_weight_g" inputmode="decimal"\nvalue="{{ submitted.get(\'net_weight_g\',\'\') }}">\n</label>\n\n<label class="field">Restbestand (g)\n<input name="remaining" inputmode="decimal"\nvalue="{{ submitted.get(\'remaining\',\'\') }}">\n</label>\n\n<label>\n<input type="checkbox" name="estimated" value="yes"\n{% if submitted.get(\'estimated\') == \'yes\' %}checked{% endif %}>\nRestbestand geschätzt\n</label>\n\n<details>\n<summary>Optionale Wägung</summary>\n<label class="field">Gewogenes Gesamtgewicht (g)\n<input name="gross" inputmode="decimal"\nvalue="{{ submitted.get(\'gross\',\'\') }}">\n</label>\n\n<label class="field">Tara dieser Rolle (g)\n<input name="tare" inputmode="decimal"\nvalue="{{ submitted.get(\'tare\',\'\') }}">\n</label>\n\n<label class="field">Tara laut Hersteller (g)\n<input name="empty_spool_weight_g" inputmode="decimal"\nvalue="{{ submitted.get(\'empty_spool_weight_g\',\'\') }}">\n</label>\n<p>Herstellerangaben zur Tara sind nicht automatisch\neine bestätigte Wägung dieser Rolle.</p>\n</details>\n\n<label class="field">Notizen\n<textarea name="notes">{{ submitted.get(\'notes\',\'\') }}</textarea>\n</label>\n\n<p>Alle Gewichte und Kalibrierungen sind freiwillig.</p>\n<button>Rolle speichern</button>\n</form>\n</section>\n{% endif %}\n\n{% if page_key == \'printers\' %}\n<section class="panel" id="printer-list">\n<h1>Drucker</h1>\n{% for printer in printers %}\n<div class="roll-card">\n<strong>{{ printer.name }}</strong>\n<div>{{ printer.manufacturer or \'\' }}\n{{ printer.model or \'\' }}</div>\n{% for nozzle in nozzles %}\n{% if nozzle.printer_id == printer.id %}\n<p>{{ nozzle.name }}</p>\n{% endif %}\n{% endfor %}\n</div>\n{% else %}\n<p>Noch keine Drucker eingerichtet.</p>\n{% endfor %}\n</section>\n<section class="panel">\n<h2 id="printer-slots">Druckerbelegung</h2>\n{% if slots %}\n{% for item in slots %}\n<p>\n<strong>{{ item.title }}</strong>:\n{% if item.roll_number %}\n<a href="./?roll={{ item.roll_number }}">\n{{ item.roll_number }}</a>\n{% else %}Frei{% endif %}\n<a href="./?slot={{ item.code }}">Einlegen</a>\n</p>\n{% endfor %}\n<a href="./labels?slots=1">Schacht-QR-Etiketten drucken</a>\n{% else %}\n<p>Kobra S1 und ACE 2 Pro sind noch nicht eingerichtet.</p>\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="setup_slots">\n<label>\n<input type="checkbox" name="confirmed" value="yes" required>\nKobra S1 mit vier ACE-Schächten und externer Rolle\nin der Filamentverwaltung einrichten.\n</label>\n<button>Schächte einrichten</button>\n</form>\n{% endif %}\n</section>\n{% endif %}\n\n{% if page_key == \'labels\' %}\n<section class="panel">\n<h1 id="qr-labels">QR-Etiketten</h1>\n<p>{{ free|length }} freie Etiketten</p>\n\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="reserve">\n\n<label class="field">Neue Etiketten\n<input type="number" name="count" min="1" max="1000"\nvalue="30" required></label>\n<button>Nummern reservieren</button>\n</form>\n\n<a href="./labels">Freie Etiketten drucken</a>\n<a href="./labels?export=1">Etikettennummern exportieren</a>\n\n<h2>Einzeletikett nachdrucken</h2>\n<form method="get" action="./labels">\n<label class="field">Rollennummer\n<input name="code" placeholder="F0001"\npattern="F[0-9]{4,19}" required>\n</label>\n<button>Etikett anzeigen</button>\n</form>\n\n<h2>Etikettenbereich drucken</h2>\n<form method="get" action="./labels" id="label-range-form">\n<label class="field">Von\n<input name="from" placeholder="F0001"\npattern="[Ff]?[0-9]{1,19}" required>\n</label>\n<label class="field">Bis einschließlich\n<input name="to" placeholder="F0012"\npattern="[Ff]?[0-9]{1,19}" required>\n</label>\n<p>Freie, zugeordnete und archivierte Nummern\nkönnen nachgedruckt werden.\nEs werden keine neuen Etiketten reserviert.</p>\n<button>Druckvorschau öffnen</button>\n</form>\n</section>\n\n\n{% endif %}\n\n{% if page_key == \'printers\' %}\n<section class="panel" id="administration">\n<h2>Drucker und Düsen verwalten</h2>\n\n<details>\n<summary>Drucker oder Düse hinzufügen</summary>\n\n\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="printer">\n\n<label class="field">Druckername\n<input name="name" required></label>\n\n<label class="field">Hersteller\n<input name="manufacturer"></label>\n\n<label class="field">Modell\n<input name="model"></label>\n\n<button>Drucker anlegen</button>\n</form>\n\n{% if printers %}\n<form method="post">\n<input type="hidden" name="csrf" value="{{ csrf }}">\n<input type="hidden" name="action" value="nozzle">\n\n<label class="field">Drucker\n<select name="printer_id">\n{% for item in printers %}\n<option value="{{ item.id }}">{{ item.name }}</option>\n{% endfor %}\n</select>\n</label>\n\n<label class="field">Düsenbezeichnung\n<input name="name" required></label>\n\n<label class="field">Durchmesser\n<select name="diameter_um">\n<option value="250">0,25 mm</option>\n<option value="400" selected>0,4 mm</option>\n<option value="600">0,6 mm</option>\n<option value="800">0,8 mm</option>\n</select>\n</label>\n\n<label class="field">Düsenmaterial\n<input name="nozzle_material"></label>\n\n<button>Düse anlegen</button>\n</form>\n{% endif %}\n</details>\n</section>\n{% endif %}\n\n{% if page_key == \'new\' %}\n<script>\n"use strict";\n\nconst csrf = {{ csrf|tojson }};\n\nconst form = document.getElementById("product-form");\n\nfunction openFieldParents(field) {\n let parent = field.parentElement;\n while (parent && parent !== form) {\n  if (parent.tagName === "DETAILS") parent.open = true;\n  parent = parent.parentElement;\n }\n}\n\nfunction showFieldError(field,message) {\n if (!field) return;\n\n openFieldParents(field);\n\n field.setAttribute("aria-invalid","true");\n field.style.outline = "2px solid #b42318";\n field.style.borderColor = "#b42318";\n\n const old = form.querySelectorAll(".fm-field-error");\n\n for (const item of old) {\n  if (item.dataset.field === field.name) item.remove();\n }\n\n const error = document.createElement("div");\n error.className = "fm-field-error";\n error.dataset.field = field.name;\n error.style.color = "#b42318";\n error.style.fontSize = "14px";\n error.style.margin = "4px 0 10px";\n error.textContent = message;\n error.id = "fm-error-" + field.name;\n field.setAttribute("aria-describedby",error.id);\n\n const label = field.closest("label");\n (label || field).insertAdjacentElement("afterend",error);\n\n field.addEventListener("input",function clearError() {\n  error.remove();\n  field.removeAttribute("aria-invalid");\n  field.removeAttribute("aria-describedby");\n  field.style.outline = "";\n  field.style.borderColor = "";\n },{once:true});\n}\n\nconst fieldErrors = {{ field_errors|tojson }};\nlet firstError = null;\n\nfor (const [name,message] of Object.entries(fieldErrors)) {\n const field = form.elements.namedItem(name);\n if (!field || !field.tagName) continue;\n\n showFieldError(field,message);\n\n if (!firstError) firstError = field;\n}\n\nif (firstError) {\n setTimeout(() => {\n  firstError.scrollIntoView({block:"center"});\n  firstError.focus({preventScroll:true});\n },120);\n} else if (Object.keys(fieldErrors).length) {\n const summary = document.getElementById("registration-errors");\n if (summary) summary.scrollIntoView({block:"center"});\n}\n\nlet nativeInvalidPending = false;\n\nform.addEventListener("invalid",event => {\n const field = event.target;\n\n openFieldParents(field);\n\n showFieldError(\n  field,\n  field.validity.valueMissing\n   ? "Bitte dieses Feld ausfüllen."\n   : "Bitte diese Eingabe prüfen."\n );\n\n if (!nativeInvalidPending) {\n  nativeInvalidPending = true;\n\n  const label = field.closest("label");\n\n  document.getElementById("native-registration-error").textContent =\n   "Bitte markierte Eingabe korrigieren: " +\n   (label ? label.textContent.trim() : field.name);\n\n  setTimeout(() => {\n   field.scrollIntoView({block:"center"});\n   field.focus({preventScroll:true});\n   nativeInvalidPending = false;\n  },100);\n }\n},true);\n\nconst photos = [];\nconst photoStatus = document.getElementById("photo-status");\nconst researchStatus = document.getElementById("research-status");\n\nconst numericFields = new Set([\n "diameter_mm","net_weight_g","density_g_cm3",\n "nozzle_min_c","nozzle_max_c","bed_min_c","bed_max_c",\n "drying_temp_c","drying_hours","empty_spool_weight_g",\n "max_print_speed_mm_s","cooling_fan_percent"\n]);\n\nfunction refreshPhotoPreviews() {\n const container = document.getElementById("photo-previews");\n container.replaceChildren();\n\n photos.forEach((file,index) => {\n  const box = document.createElement("div");\n  const img = document.createElement("img");\n  const url = URL.createObjectURL(file);\n  img.src = url;\n  img.style.width = "80px";\n  img.style.height = "80px";\n  img.style.objectFit = "cover";\n  img.onload = img.onerror = () => URL.revokeObjectURL(url);\n  const remove = document.createElement("button");\n  remove.type = "button";\n  remove.textContent = "Entfernen";\n  remove.onclick = () => {\n   photos.splice(index,1);\n   refreshPhotoPreviews();\n  };\n  box.append(img,remove);\n  container.append(box);\n });\n\n document.getElementById("photo-count").textContent =\n  photos.length + " von 4 Fotos ausgewählt";\n}\n\nfunction addPhotos(input) {\n for (const file of input.files) {\n  if (photos.length >= 4) break;\n  if (file.type.startsWith("image/")) photos.push(file);\n }\n input.value = "";\n refreshPhotoPreviews();\n}\n\nfor (const id of ["mv-camera", "mv-gallery"]) {\n const input = document.getElementById(id);\n input.addEventListener("change", () => addPhotos(input));\n}\n\ndocument.getElementById("photo-clear").onclick = () => {\n photos.length = 0;\n refreshPhotoPreviews();\n photoStatus.textContent = "";\n};\n\nasync function preparePhoto(file) {\n const url = URL.createObjectURL(file);\n try {\n  const img = new Image();\n  img.src = url;\n  await img.decode();\n\n  const scale = Math.min(\n   1, 1500 / Math.max(img.width, img.height)\n  );\n\n  const canvas = document.createElement("canvas");\n  canvas.width = Math.max(1, Math.round(img.width * scale));\n  canvas.height = Math.max(1, Math.round(img.height * scale));\n\n  canvas.getContext("2d").drawImage(\n   img, 0, 0, canvas.width, canvas.height\n  );\n\n  return canvas.toDataURL("image/jpeg", 0.82).split(",")[1];\n } finally {\n  URL.revokeObjectURL(url);\n }\n}\n\nasync function postJson(path, data) {\n const response = await fetch(path, {\n  method:"POST",\n  headers:{\n   "Content-Type":"application/json",\n   "X-Filament-CSRF":csrf\n  },\n  body:JSON.stringify(data)\n });\n\n const body = await response.json();\n\n if (path === "./research") {\n  return {\n   ok: response.ok,\n   result: body.result || {},\n   error: body.error || "",\n   code: body.code || "",\n   field_errors: body.field_errors || {}\n  };\n }\n\n if (!response.ok) {\n  throw new Error(body.error || "Anfrage fehlgeschlagen");\n }\n\n return body.result;\n}\n\nfunction applyValue(name, value) {\n const field = form.elements.namedItem(name);\n\n if (\n  field && !field.value &&\n  value !== null && value !== undefined\n ) {\n  field.value = String(value);\n }\n}\n\ndocument.getElementById("photo-read").onclick = async function() {\n if (!photos.length) {\n  photoStatus.textContent = "Bitte Fotos auswählen.";\n  return;\n }\n\n this.disabled = true;\n photoStatus.textContent = "Etikett wird ausgewertet ...";\n\n try {\n  const images = await Promise.all(\n   photos.map(preparePhoto)\n  );\n\n  const result = await postJson("./photo", {images});\n\n  for (const [name,value] of Object.entries(result)) {\n   applyValue(name,value);\n  }\n\n  photoStatus.textContent =\n   "Erkennung abgeschlossen. Angaben bitte prüfen.";\n\n } catch(error) {\n  photoStatus.textContent = error.message;\n } finally {\n  this.disabled = false;\n }\n};\n\ndocument.getElementById("research-button").onclick = async function() {\n this.disabled = true;\n researchStatus.textContent = "Recherche läuft ...";\n\n try {\n  const data = {};\n\n  for (const [name,value] of new FormData(form)) {\n   if (!Object.keys({{ labels|tojson }}).includes(name)) continue;\n   if (!value.trim()) continue;\n\n   data[name] = value.trim();\n  }\n\n  const response = await postJson("./research", data);\n  const result = response.result;\n  const lines = [];\n  let first = null;\n\n  for (const [name,message] of Object.entries(response.field_errors)) {\n   const field = form.elements.namedItem(name);\n\n   if (field && field.tagName) {\n    showFieldError(field,message);\n    if (!first) first = field;\n   }\n\n   const labels = {{ labels|tojson }};\n   lines.push((labels[name] || name) + ": " + message);\n  }\n\n  if (first) {\n   setTimeout(() => {\n    first.scrollIntoView({block:"center"});\n    first.focus({preventScroll:true});\n   },120);\n  }\n\n  if (!response.ok) {\n   researchStatus.textContent =\n    [response.error, response.code, ...lines]\n      .filter(Boolean).join(" | ");\n   return;\n  }\n\n  if (lines.length) {\n   lines.unshift(\n    "Recherche mit gültigen Angaben durchgeführt."\n   );\n  }\n\n  for (const [name,item] of Object.entries(result)) {\n   applyValue(name,item.value);\n   lines.push(name + ": " + item.value +\n    " – " + (item.source_url || ""));\n  }\n\n  researchStatus.textContent =\n   lines.join(" | ") || "Keine weiteren Angaben gefunden.";\n\n } catch(error) {\n  researchStatus.textContent = error.message;\n } finally {\n  this.disabled = false;\n }\n};\n</script>\n{% endif %}\n\n<script>\n"use strict";\n\n// HA frontend and ingress iframe share the HA origin.\n// Transfer only validated QR identifiers, never auth information.\nfunction filamentReadParentQR() {\n    try {\n        if (window.parent === window) return;\n\n        if (window.parent.location.origin !== location.origin) return;\n\n        const outer = new URL(window.parent.location.href);\n        const roll = outer.searchParams.get("fm_roll");\n        const slot = outer.searchParams.get("fm_slot");\n\n        if (!roll && !slot) return;\n        if (roll && slot) return;\n\n        if (roll && !/^F[0-9]{4,19}$/.test(roll)) return;\n        if (slot && !/^(ACE[1-4]|EXT)$/.test(slot)) return;\n\n        const inner = new URL("./", location.href);\n\n        if (roll) inner.searchParams.set("scan", roll);\n        if (slot) inner.searchParams.set("slot", slot);\n\n        outer.searchParams.delete("fm_roll");\n        outer.searchParams.delete("fm_slot");\n\n        window.parent.history.replaceState(\n            window.parent.history.state, "", outer.href\n        );\n\n        location.replace(inner.href);\n    } catch (_) {\n        // Never bypass HA authentication on a bridge failure.\n    }\n}\n\nwindow.addEventListener("pageshow", filamentReadParentQR);\nwindow.addEventListener("focus", filamentReadParentQR);\nwindow.addEventListener("message", function(event) {\n    if (\n        event.source === window.parent &&\n        event.origin === location.origin\n    ) {\n        filamentReadParentQR();\n    }\n});\n\nif (window.parent !== window) {\n    window.parent.postMessage(\n        {type: "home-assistant/subscribe-properties"},\n        location.origin\n    );\n}\n\nfilamentReadParentQR();\n\nconst scanParams = new URL(location.href).searchParams;\nif (scanParams.has("scan")) {\n    const target = document.getElementById("roll-detail") ||\n                   document.getElementById("new-roll");\n    if (target) target.scrollIntoView();\n}\n</script>\n'
 
 LABEL_TEMPLATE = '\n<div class="panel no-print">\n<h1>QR-Etiketten</h1>\n<a href="./?page=labels">Zurück zu QR-Etiketten</a>\n<button onclick="window.print()">Drucken</button>\n</div>\n\n{% for chunk in records|batch(30) %}\n<div class="sheet-scroll">\n<div class="sheet">\n{% for item in chunk %}\n<div class="label">\n{{ qr_svg(item.qr_payload)|safe }}\n<div class="rollid">{{ item.roll_number }}</div>\n<div class="no-print" style="font-size:8px;overflow-wrap:anywhere">\n{{ item.qr_payload }}\n</div>\n<div class="brand">Filamentverwaltung</div>\n</div>\n{% endfor %}\n</div>\n</div>\n{% endfor %}\n\n<script>\n"use strict";\n\n// Select the actual stable HA panel path.\n// The server accepts only explicitly supported non-token paths.\ntry {\n    if (\n        window.parent !== window &&\n        window.parent.location.origin === location.origin\n    ) {\n        const paths = {{ panel_paths|tojson }};\n        const current = {{ panel_path|tojson }};\n        const path = window.parent.location.pathname.replace(/\\/+$/, "");\n\n        if (paths.includes(path) && path !== current) {\n            const url = new URL(location.href);\n            url.searchParams.set("panel", path);\n            location.replace(url.href);\n        }\n    }\n} catch (_) {}\n</script>\n'

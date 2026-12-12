@@ -109,6 +109,355 @@ class WebTests(unittest.TestCase):
 
 
 
+
+
+    def fm09_material_id(self):
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            return RollService(
+                connection
+            ).catalogue.list_products()[0]["id"]
+
+    def fm09_edit(self, material_id, **values):
+        import re
+
+        url = (
+            "/?page=material&id="
+            + str(material_id) + "&edit=1"
+        )
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+
+        from html.parser import HTMLParser
+
+        class RevisionParser(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.revisions = []
+
+            def handle_starttag(self, tag, attrs):
+                values = dict(attrs)
+
+                if (
+                    tag == "input"
+                    and values.get("type") == "hidden"
+                    and values.get("name") == "revision"
+                ):
+                    self.revisions.append(
+                        values.get("value", "")
+                    )
+
+        parser = RevisionParser()
+        parser.feed(response.get_data(as_text=True))
+        parser.close()
+
+        self.assertEqual(len(parser.revisions), 1)
+
+        revision = parser.revisions[0]
+
+        self.assertIsNotNone(
+            re.fullmatch(r"[0-9a-f]{64}", revision)
+        )
+
+        data = {
+            "material_id": str(material_id),
+            "revision": revision,
+        }
+
+        data.update(values)
+
+        return self.post("material_edit", **data)
+
+    def test_fm09_material_detail_read_only(self):
+        self.assertEqual(
+            self.fm05_new(density_g_cm3="1.24").status_code,
+            303,
+        )
+
+        material_id = self.fm09_material_id()
+        before = self.fm05_counts()
+
+        response = self.client.get(
+            "/?page=material&id=" + str(material_id)
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="material-detail"', response.data)
+        self.assertIn(b'id="material-edit-button"', response.data)
+        self.assertIn(b"1.24", response.data)
+        self.assertIn(b"F0001", response.data)
+        self.assertNotIn(b'id="material-edit-form"', response.data)
+        self.assertNotIn(b'id="product-form"', response.data)
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm09_material_edit_mode(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        material_id = self.fm09_material_id()
+        before = self.fm05_counts()
+
+        response = self.client.get(
+            "/?page=material&id="
+            + str(material_id) + "&edit=1"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="material-edit-form"', response.data)
+        self.assertIn(b'name="revision"', response.data)
+        self.assertIn(b"Abbrechen", response.data)
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm09_material_update_preserves_roll_identity(self):
+        self.assertEqual(
+            self.fm05_new(
+                density_g_cm3="1.24",
+                remaining="500",
+            ).status_code,
+            303,
+        )
+
+        material_id = self.fm09_material_id()
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            service = RollService(connection)
+            before = service.get_roll("F0001")
+            old_properties = (
+                service.catalogue.list_properties(material_id)
+            )
+
+        response = self.fm09_edit(
+            material_id,
+            product_name="Corrected PLA",
+            density_g_cm3="1,25",
+        )
+
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("page=material", response.headers["Location"])
+
+        from filament_web.app import material_view
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            service = RollService(connection)
+            after = service.get_roll("F0001")
+            view = material_view(service, material_id)
+
+            for key in (
+                "id", "roll_number", "product_id",
+                "remaining_weight_ug", "status",
+                "nominal_net_weight_ug", "diameter_um",
+            ):
+                self.assertEqual(before[key], after[key])
+
+            self.assertEqual(
+                view["values"]["product_name"],
+                "Corrected PLA",
+            )
+            self.assertEqual(
+                view["values"]["density_g_cm3"],
+                1.25,
+            )
+
+            for item in old_properties:
+                self.assertIn(item, view["properties"])
+
+    def test_fm09_material_clear_optional_preserves_evidence(self):
+        self.assertEqual(
+            self.fm05_new(density_g_cm3="1.24").status_code,
+            303,
+        )
+
+        material_id = self.fm09_material_id()
+
+        response = self.fm09_edit(
+            material_id,
+            density_g_cm3="",
+        )
+
+        self.assertEqual(response.status_code, 303)
+
+        from filament_web.app import material_view
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            view = material_view(
+                RollService(connection), material_id
+            )
+
+            self.assertNotIn(
+                "density_g_cm3", view["values"]
+            )
+
+            self.assertTrue(any(
+                item["property_key"] == "density_g_cm3"
+                and item["number_value"] == 1.24
+                for item in view["properties"]
+            ))
+
+    def test_fm09_material_noop_does_not_add_evidence(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        material_id = self.fm09_material_id()
+        before = self.fm05_counts()
+
+        response = self.fm09_edit(
+            material_id,
+            product_name="Basic PLA",
+        )
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm09_material_invalid_range_rolls_back(self):
+        self.assertEqual(
+            self.fm05_new(
+                nozzle_min_c="190",
+                nozzle_max_c="220",
+            ).status_code,
+            303,
+        )
+
+        material_id = self.fm09_material_id()
+        before = self.fm05_counts()
+
+        response = self.fm09_edit(
+            material_id,
+            product_name="Must not persist",
+            nozzle_min_c="240",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b'id="material-edit-form"', response.data)
+        self.assertEqual(self.fm05_counts(), before)
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            product = RollService(
+                connection
+            ).catalogue.get_product(material_id)
+
+            self.assertEqual(product["name"], "Basic PLA")
+
+    def test_fm09_shared_manufacturer_confirmation(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        material_id = self.fm09_material_id()
+
+        response = self.fm09_edit(
+            material_id,
+            manufacturer_url="www.example.invalid",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        response = self.fm09_edit(
+            material_id,
+            manufacturer_url="www.example.invalid",
+            confirm_manufacturer="yes",
+        )
+
+        self.assertEqual(response.status_code, 303)
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            product = RollService(
+                connection
+            ).catalogue.get_product(material_id)
+
+            self.assertEqual(
+                product["manufacturer_website"],
+                "https://www.example.invalid",
+            )
+
+    def test_fm09_material_stale_edit_rejected(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        material_id = self.fm09_material_id()
+
+        response = self.fm09_edit(
+            material_id,
+            revision="0" * 64,
+            product_name="Stale update",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            product = RollService(
+                connection
+            ).catalogue.get_product(material_id)
+
+            self.assertEqual(product["name"], "Basic PLA")
+
+    def test_fm09_material_search_and_prefill(self):
+        self.assertEqual(
+            self.fm05_new(density_g_cm3="1.24").status_code,
+            303,
+        )
+        self.assertEqual(
+            self.fm05_new(
+                product_name="Other PETG",
+                material="PETG",
+                color="Black",
+            ).status_code,
+            303,
+        )
+
+        with open_database(
+            self.root / "filament.sqlite3"
+        ) as connection:
+            products = RollService(
+                connection
+            ).catalogue.list_products()
+
+            material_id = next(
+                item["id"] for item in products
+                if item["name"] == "Basic PLA"
+            )
+
+        response = self.client.get(
+            "/?page=catalog&q=Turquoise"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        catalog = response.data.split(
+            b'id="material-catalog"', 1
+        )[1].split(b"</section>", 1)[0]
+
+        self.assertIn(b"Basic PLA", catalog)
+        self.assertNotIn(b"Other PETG", catalog)
+
+        response = self.client.get(
+            "/?page=new&product=" + str(material_id)
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="product-form"', response.data)
+        self.assertIn(b'1.24', response.data)
+
+    def test_fm09_material_duplicate_identity_rejected(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+
+        first = self.fm09_material_id()
+
+        self.assertEqual(
+            self.fm05_new(color="Black").status_code,
+            303,
+        )
+
+        before = self.fm05_counts()
+
+        response = self.fm09_edit(first, color="Black")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.fm05_counts(), before)
+
     def test_fm09_catalog_is_default_page(self):
         self.assertEqual(self.fm05_new().status_code, 303)
         response = self.client.get("/")
