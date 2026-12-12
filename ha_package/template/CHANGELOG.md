@@ -1,3 +1,11 @@
+## 0.1.3
+
+- Field-specific registration validation errors.
+- Multiple errors shown before database writes.
+- Open collapsed sections and focus invalid fields.
+- Preserve submitted registration values.
+- No database migration.
+
 ## 0.1.2
 
 - Unified material recognition and roll registration.

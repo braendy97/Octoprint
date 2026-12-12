@@ -101,6 +101,65 @@ class WebTests(unittest.TestCase):
 
 
 
+
+
+    def fm06_rejected(self, field, **values):
+        before = self.fm05_counts()
+        response = self.fm05_new(**values)
+
+        self.assertEqual(response.status_code,400)
+        self.assertEqual(self.fm05_counts(),before)
+        self.assertIn(b'id="registration-errors"',response.data)
+        self.assertIn(
+            ('data-error-field="' + field + '"').encode(),
+            response.data,
+        )
+
+        return response
+
+    def test_fm06_required_material_field(self):
+        self.fm06_rejected(
+            "product_name",product_name=""
+        )
+
+    def test_fm06_invalid_density_field(self):
+        response = self.fm06_rejected(
+            "density_g_cm3",density_g_cm3="1.24 g/cm3"
+        )
+        self.assertIn(b"Turquoise",response.data)
+        self.assertIn(b"1.24 g/cm3",response.data)
+
+    def test_fm06_invalid_temperature_range(self):
+        self.fm06_rejected(
+            "nozzle_max_c",
+            nozzle_min_c="220",
+            nozzle_max_c="190",
+        )
+
+    def test_fm06_invalid_ean_field(self):
+        self.fm06_rejected(
+            "ean",ean="1234567890123"
+        )
+
+    def test_fm06_invalid_gross_and_tare(self):
+        self.fm06_rejected(
+            "gross",gross="100",tare="200"
+        )
+
+    def test_fm06_estimate_requires_value(self):
+        self.fm06_rejected(
+            "remaining",estimated="yes"
+        )
+
+    def test_fm06_multiple_calibration_errors(self):
+        response = self.fm06_rejected(
+            "scope",nozzle_temp="210"
+        )
+        self.assertIn(
+            b'data-error-field="confirmed"',
+            response.data,
+        )
+
     def fm05_new(self, **overrides):
         data = {
             "manufacturer": "FM05 Synthetic",
