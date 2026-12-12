@@ -1,3 +1,11 @@
+# 0.1.1
+
+- Permanent HA QR links for roll registration and lookup.
+- Logical ACE 2 Pro and external spool assignments.
+- Confirmed slot switching with preserved history.
+- Existing SQLite schema retained.
+- No direct printer connection or new network port.
+
 # 0.1.0
 
 - Eigenstaendige Filamentverwaltung auf Basis des Materialkerns.

@@ -515,6 +515,15 @@ class SpoolRegistry:
 
             self.connection.execute(
                 """
+                UPDATE slot_assignments
+                SET released_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE spool_id = ? AND released_at IS NULL
+                """,
+                (spool_id,),
+            )
+
+            self.connection.execute(
+                """
                 UPDATE spools
                 SET status = 'archived',
                     archive_reason = ?,
