@@ -1,3 +1,11 @@
+## 0.2.0
+
+- Separate catalog, registration, printer and label pages.
+- Read-only QR reprinting by existing number range.
+- Preserve permanent QR identities and existing scan flows.
+- Material and printer editing follows in FM09-B/C.
+- No database migration.
+
 ## 0.1.5
 
 - Accept manufacturer websites without URL schemes.

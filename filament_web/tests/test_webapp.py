@@ -107,6 +107,142 @@ class WebTests(unittest.TestCase):
 
 
 
+
+
+    def test_fm09_catalog_is_default_page(self):
+        self.assertEqual(self.fm05_new().status_code, 303)
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="material-catalog"', response.data)
+        self.assertIn(b"Basic PLA", response.data)
+        self.assertIn(b'id="main-navigation"', response.data)
+        self.assertNotIn(b'id="product-form"', response.data)
+        self.assertNotIn(b'id="label-range-form"', response.data)
+
+    def test_fm09_registration_is_independent_page(self):
+        response = self.client.get("/?page=new")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="product-form"', response.data)
+        self.assertIn(b'id="photo-previews"', response.data)
+        self.assertNotIn(b'id="material-catalog"', response.data)
+        self.assertNotIn(b'id="printer-list"', response.data)
+
+    def test_fm09_printer_page(self):
+        self.post("printer", name="Synthetic Printer")
+        response = self.client.get("/?page=printers")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="printer-list"', response.data)
+        self.assertIn(b"Synthetic Printer", response.data)
+        self.assertNotIn(b'id="product-form"', response.data)
+        self.assertNotIn(b'id="label-range-form"', response.data)
+
+    def test_fm09_label_page_and_reservation_redirect(self):
+        response = self.client.get("/?page=labels")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="label-range-form"', response.data)
+        self.assertIn(b'./labels?export=1', response.data)
+        self.assertNotIn(b'id="product-form"', response.data)
+        self.assertNotIn(b'id="printer-list"', response.data)
+
+        response = self.post("reserve", count="2")
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("page=labels", response.headers["Location"])
+
+    def test_fm09_label_range_mixed_statuses(self):
+        self.post("reserve", count="3")
+        self.assertEqual(
+            self.fm05_new(
+                roll_number="F0001"
+            ).status_code, 303
+        )
+        self.assertEqual(
+            self.fm05_new(
+                roll_number="F0002"
+            ).status_code, 303
+        )
+        self.assertEqual(
+            self.post(
+                "archive",
+                roll_number="F0002",
+                confirmed="yes",
+            ).status_code, 303
+        )
+
+        before = self.fm05_counts()
+
+        response = self.client.get(
+            "/labels?from=F001&to=F0003"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        for number in ("F0001", "F0002", "F0003"):
+            self.assertIn(
+                ('class="rollid">' + number + '</div>').encode(),
+                response.data
+            )
+
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm09_missing_labels_are_not_created(self):
+        self.post("reserve", count="2")
+        before = self.fm05_counts()
+
+        response = self.client.get(
+            "/labels?from=F0001&to=F0004"
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIn(b"F0003", response.data)
+        self.assertIn(b"F0004", response.data)
+        self.assertNotIn(b'class="rollid"', response.data)
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm09_invalid_and_excessive_ranges(self):
+        before = self.fm05_counts()
+
+        for query in (
+            "from=F0003&to=F0001",
+            "from=F0001&to=F1001",
+            "from=F0000&to=F0001",
+            "from=invalid&to=F0001",
+            "from=F0001",
+            "from=F0001&to=F0002&slots=1",
+            "from=F0001&to=F0002&code=F0001",
+        ):
+            with self.subTest(query=query):
+                response = self.client.get("/labels?" + query)
+                self.assertEqual(response.status_code, 400)
+
+        self.assertEqual(self.fm05_counts(), before)
+
+    def test_fm09_range_export_and_qr_identity(self):
+        from filament_web.app import qr_address
+
+        self.post("reserve", count="3")
+        before = self.fm05_counts()
+
+        response = self.client.get(
+            "/labels?from=2&to=3&export=urls"
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(
+            response.data.decode().splitlines(),
+            [
+                qr_address("roll", "F0002"),
+                qr_address("roll", "F0003"),
+            ],
+        )
+
+        self.assertEqual(self.fm05_counts(), before)
+
+        response = self.client.get("/?scan=F0002")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="product-form"', response.data)
+        self.assertIn(b"QR-Etikett F0002 ist frei", response.data)
+
     def test_fm08_www_manufacturer_website_registration(self):
         response = self.fm05_new(
             manufacturer_url="www.example.invalid"
@@ -586,7 +722,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.fm05_counts(),before)
 
     def test_fm05_single_form_and_no_mandatory_catalogue(self):
-        page = self.client.get("/")
+        page = self.client.get("/?page=new")
         self.assertEqual(page.status_code,200)
         self.assertIn(b'name="action" value="register_unified"',page.data)
         self.assertNotIn(b'name="product_id" required',page.data)

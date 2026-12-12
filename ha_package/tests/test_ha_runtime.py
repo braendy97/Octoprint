@@ -189,8 +189,38 @@ class HaRuntimeTests(unittest.TestCase):
 
         self.assertEqual(
             response.headers["Location"],
-            "./",
+            "./?page=labels",
         )
+
+        # Keep redirects relative for Home Assistant ingress.
+        self.assertTrue(
+            response.headers["Location"].startswith("./")
+        )
+
+        # Verify the authenticated destination itself.
+        destination = self.get("/?page=labels")
+
+        self.assertEqual(destination.status_code, 200)
+        self.assertIn(
+            b'id="label-range-form"',
+            destination.data,
+        )
+
+        self.assertNotIn(
+            b'id="product-form"',
+            destination.data,
+        )
+
+        with open_database(
+            self.data / "filament.sqlite3"
+        ) as connection:
+            self.assertEqual(
+                len(
+                    RollService(connection)
+                    .labels.list_free_labels()
+                ),
+                2,
+            )
 
     def test_persistent_data_after_app_restart(self):
         self.assertEqual(
